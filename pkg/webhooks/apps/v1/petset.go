@@ -142,6 +142,9 @@ func (w *PetSetCustomWebhook) ValidateUpdate(ctx context.Context, old, newObj ru
 	}
 	petsetlog.Info("validate update", "name", ps.Name)
 
+	if ps.DeletionTimestamp != nil {
+		return nil, nil
+	}
 	// TODO(user): fill in your validation logic upon object update.
 	return nil, w.validatePlacementPolicy(ctx, ps)
 }
