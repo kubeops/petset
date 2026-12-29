@@ -1,0 +1,74 @@
+# Hub cluster.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: mongo
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 5
+  serviceName: mongo-pods
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: mongo
+  selector:
+    matchLabels:
+      app: mongo
+  template:
+    metadata:
+      labels:
+        app: mongo
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: mongod
+          image: mongo:8.0
+          command: ["bash", "/scripts/mongo-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MONGO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongo-auth
+                  key: MONGO_ROOT_PASSWORD
+          ports:
+            - name: mongo
+              containerPort: 27017
+          readinessProbe:
+            exec:
+              command: ["mongosh", "--quiet", "--eval", "db.hello().ok"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/mongo-dcdr
+            - name: key
+              mountPath: /etc/mongo-key
+      volumes:
+        - name: scripts
+          configMap:
+            name: mongo-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: mongo-conf
+        - name: key
+          secret:
+            secretName: mongo-auth
+            items:
+              - key: keyfile
+                path: keyfile
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi

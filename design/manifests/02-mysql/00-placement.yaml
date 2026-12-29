@@ -1,0 +1,28 @@
+# Hub cluster. Two Group Replication groups of three: pods 0-2 form group "gr-a" in dc-a,
+# pods 3-5 form group "gr-b" in dc-b. dc-w is the third vote for the failover controller
+# (Arbiter: no pod). The groups never span the WAN; an asynchronous channel joins them.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: mysql
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0, 1, 2]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [3, 4, 5]
+      - clusterName: dc-w
+        role: Arbiter
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: mysql
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: FailoverGroup
+metadata:
+  name: mysql

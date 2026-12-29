@@ -1,0 +1,28 @@
+# Hub cluster. Pods 0 and 1 run in dc-a, pods 2 and 3 in dc-b. dc-w is the third vote
+# (Arbiter: it holds no pod; the dr-controlplane etcd member lives there).
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: pg
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0, 1]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [2, 3]
+      - clusterName: dc-w
+        role: Arbiter
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: pg
+---
+# Created by the failover controller in production; listed so failoverGroupRef resolves.
+apiVersion: apps.k8s.appscode.com/v1
+kind: FailoverGroup
+metadata:
+  name: pg

@@ -1,0 +1,128 @@
+# Applied to EACH Member, wrapped in a ManifestWork per Member.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: kafka
+  ports:
+    - name: client
+      port: 9092
+    - name: controller
+      port: 9093
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mm2-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: mm2
+  ports:
+    - name: connect
+      port: 8083
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-conf
+  namespace: demo
+data:
+  # pod, data center, KRaft cluster id (one cluster per DC)
+  topology: |
+    kafka-0 dc-a 5L6g3nShT-eMCtK--X86sw
+    kafka-1 dc-a 5L6g3nShT-eMCtK--X86sw
+    kafka-2 dc-a 5L6g3nShT-eMCtK--X86sw
+    kafka-3 dc-b q1Sh-9_ISia_zwGINzRvyQ
+    kafka-4 dc-b q1Sh-9_ISia_zwGINzRvyQ
+    kafka-5 dc-b q1Sh-9_ISia_zwGINzRvyQ
+  # mm2 pod, the DC it runs in (it mirrors INTO that DC when that DC is passive)
+  mm2: |
+    mm2-0 dc-a
+    mm2-1 dc-b
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-scripts
+  namespace: demo
+data:
+  kafka-entry.sh: |
+    #!/bin/bash
+    # One broker+controller node of the KRaft cluster of this pod's DC. Clusters never span DCs.
+    set -u
+    ME=$HOSTNAME; ORD=${ME##*-}
+    DOM=kafka-pods.${POD_NAMESPACE}.svc.slice.local
+    read -r MYDC CID < <(awk -v p="$ME" '$1==p{print $2, $3}' /etc/kafka-dcdr/topology)
+    VOTERS=$(awk -v d="$MYDC" -v dom="$DOM" '$2==d{split($1,a,"-"); printf "%s%d@%s.%s:9093", s, (a[2]%3)+1, $1, dom; s=","}' /etc/kafka-dcdr/topology)
+    export KAFKA_NODE_ID=$(( ORD % 3 + 1 )) CLUSTER_ID=$CID KAFKA_PROCESS_ROLES=broker,controller
+    export KAFKA_CONTROLLER_QUORUM_VOTERS=$VOTERS KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+    export KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://$ME.$DOM:9092 KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+    export KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+    export KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3 KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3 KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+    export KAFKA_DEFAULT_REPLICATION_FACTOR=3 KAFKA_MIN_INSYNC_REPLICAS=2 KAFKA_NUM_PARTITIONS=6 KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+    export KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE=false KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 KAFKA_LOG_DIRS=/var/lib/kafka/data
+    export KAFKA_HEAP_OPTS="-Xms384m -Xmx384m"
+    exec /__cacert_entrypoint.sh /etc/kafka/docker/run
+  mm2-entry.sh: |
+    #!/bin/bash
+    # MirrorMaker 2 in dedicated mode, one direction: from the OTHER DC's cluster into this
+    # DC's cluster, and only while this DC is not the active one. While this DC is active the
+    # pod idles (its mirror direction would be the reverse of what the active cluster needs).
+    set -u
+    ME=$HOSTNAME
+    DOM=kafka-pods.${POD_NAMESPACE}.svc.slice.local
+    read -r MYDC < <(awk -v p="$ME" '$1==p{print $2}' /etc/kafka-dcdr/mm2)
+    if [ "$MYDC" = dc-a ]; then SRC=dcb; DST=dca; else SRC=dca; DST=dcb; fi
+    boot() { awk -v d="$1" -v dom="$DOM" '$2==d{printf "%s%s.%s:9092", s, $1, dom; s=","}' /etc/kafka-dcdr/topology; }
+    cat >/tmp/mm2.properties <<EOT
+    clusters = dca, dcb
+    dca.bootstrap.servers = $(boot dc-a)
+    dcb.bootstrap.servers = $(boot dc-b)
+    $SRC->$DST.enabled = true
+    $SRC->$DST.topics = .*
+    $SRC->$DST.groups = .*
+    $DST->$SRC.enabled = false
+    replication.policy.class = org.apache.kafka.connect.mirror.IdentityReplicationPolicy
+    replication.factor = 3
+    checkpoints.topic.replication.factor = 3
+    heartbeats.topic.replication.factor = 3
+    offset-syncs.topic.replication.factor = 3
+    offset.storage.replication.factor = 3
+    status.storage.replication.factor = 3
+    config.storage.replication.factor = 3
+    sync.group.offsets.enabled = true
+    sync.group.offsets.interval.seconds = 5
+    emit.checkpoints.interval.seconds = 5
+    refresh.topics.interval.seconds = 5
+    refresh.groups.interval.seconds = 5
+    offset.lag.max = 10
+    # latest, not earliest: MM2 resumes by its stored offsets, and after a direction reversal a stale
+    # offset replays the tail. A fresh start must begin at the end; backfill is a deliberate one-off.
+    $SRC.consumer.auto.offset.reset = latest
+    tasks.max = 6
+    EOT
+    export KAFKA_HEAP_OPTS="-Xms256m -Xmx256m"
+    PID=
+    while true; do
+      ACTIVE=$(tr -d '[:space:]' </etc/kafka-active/active-dc 2>/dev/null)
+      if [ "$ACTIVE" = "$MYDC" ]; then
+        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo "mm2: $MYDC is active, stopping mirror"; kill "$PID"; wait "$PID"; PID=; fi
+      elif [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+        echo "mm2: $MYDC is passive, mirroring $SRC -> $DST"
+        /opt/kafka/bin/connect-mirror-maker.sh /tmp/mm2.properties & PID=$!
+      fi
+      sleep 3
+    done

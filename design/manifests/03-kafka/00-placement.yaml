@@ -1,0 +1,50 @@
+# Hub cluster. Two INDEPENDENT Kafka clusters, one per DC: pods 0-2 in dc-a, pods 3-5 in
+# dc-b (the "kafka" PetSet). One MirrorMaker 2 pod per DC (the "mm2" PetSet): mm2-0 in dc-a,
+# mm2-1 in dc-b; only the one in the PASSIVE DC mirrors. dc-w is the third vote for the
+# failover controller (Arbiter: no pod). Both policies share one failover group.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: kafka
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0, 1, 2]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [3, 4, 5]
+      - clusterName: dc-w
+        role: Arbiter
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: kafka
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: kafka-mm2
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [1]
+      - clusterName: dc-w
+        role: Arbiter
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: kafka
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: FailoverGroup
+metadata:
+  name: kafka

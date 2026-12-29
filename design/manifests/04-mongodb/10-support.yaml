@@ -1,0 +1,75 @@
+# Applied to EVERY location that holds a pod: dc-a, dc-b and dc-w. Wrapped in a ManifestWork each.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: mongo
+  ports:
+    - name: mongo
+      port: 27017
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-auth
+  namespace: demo
+stringData:
+  MONGO_ROOT_PASSWORD: change-me
+  # openssl rand -base64 756 in production
+  keyfile: dGhpcy1pcy1hLWxhYi1rZXlmaWxlLXJlcGxhY2UtbWUtaW4tcHJvZHVjdGlvbi10aGlzLWlzLWEtbGFiLWtleWZpbGUtcmVwbGFjZS1tZS1pbi1wcm9kdWN0aW9u
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongo-conf
+  namespace: demo
+data:
+  # pod, location, priority. dc-a is preferred: when it returns and has caught up the
+  # primary moves back by itself (priority takeover). The witness has priority 0.
+  topology: |
+    mongo-0 dc-a 2
+    mongo-1 dc-a 2
+    mongo-2 dc-b 1
+    mongo-3 dc-b 1
+    mongo-4 dc-w 0
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongo-scripts
+  namespace: demo
+data:
+  mongo-entry.sh: |
+    #!/bin/bash
+    # Every pod runs mongod. Pod 0 additionally plays the operator ONCE: it initiates the
+    # replica set and creates the root user. After that, election, failover, failback and
+    # rollback of a returning primary are mongod's own, with no controller involved.
+    set -u
+    ME=$HOSTNAME; ORD=${ME##*-}
+    DOM=mongo-pods.${POD_NAMESPACE}.svc.slice.local
+    PW=$MONGO_ROOT_PASSWORD
+    cp /etc/mongo-key/keyfile /data/keyfile; chown mongodb:mongodb /data/keyfile; chmod 400 /data/keyfile
+    agent() {
+      until mongosh --quiet --eval 'db.hello().ok' >/dev/null 2>&1; do sleep 2; done
+      [ "$ORD" = 0 ] || return 0
+      st=$(mongosh --quiet --eval 'try { rs.status().ok } catch(e) { e.codeName }' 2>/dev/null)
+      [ "$st" = NotYetInitialized ] || return 0
+      members=$(awk -v dom="$DOM" '{split($1,a,"-"); printf "%s{_id:%d,host:\"%s.%s:27017\",priority:%d,votes:1}", s, a[2], $1, dom, $3; s=","}' /etc/mongo-dcdr/topology)
+      for p in $(awk '{print $1}' /etc/mongo-dcdr/topology); do until mongosh --quiet --host "$p.$DOM" --eval 'db.hello().ok' >/dev/null 2>&1; do sleep 2; done; done
+      mongosh --quiet --eval "rs.initiate({_id:'rs0',settings:{electionTimeoutMillis:5000},members:[$members]})"
+      until mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true; do sleep 2; done
+      mongosh --quiet admin --eval "db.createUser({user:'root',pwd:'$PW',roles:['root']})"
+      echo "mongo-entry: replica set initiated"
+    }
+    agent &
+    exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /data/keyfile --wiredTigerCacheSizeGB 0.25 --dbpath /data/db

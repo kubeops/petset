@@ -1,0 +1,119 @@
+# Hub cluster.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: kafka
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 6
+  serviceName: kafka-pods
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: kafka
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.1
+          command: ["bash", "/scripts/kafka-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: client
+              containerPort: 9092
+            - name: controller
+              containerPort: 9093
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kafka/data
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/kafka-dcdr
+      volumes:
+        - name: scripts
+          configMap:
+            name: kafka-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: kafka-conf
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: mm2
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 2
+  serviceName: mm2-pods
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: kafka-mm2
+  selector:
+    matchLabels:
+      app: mm2
+  template:
+    metadata:
+      labels:
+        app: mm2
+    spec:
+      containers:
+        - name: mm2
+          image: apache/kafka:3.9.1
+          command: ["bash", "/scripts/mm2-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: connect
+              containerPort: 8083
+          readinessProbe:
+            exec:
+              command: ["bash", "-c", "true"]
+            periodSeconds: 10
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/kafka-dcdr
+            - name: active
+              mountPath: /etc/kafka-active
+      volumes:
+        - name: scripts
+          configMap:
+            name: kafka-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: kafka-conf
+        - name: active
+          configMap:
+            name: kafka-active

@@ -1,0 +1,32 @@
+# Hub cluster. ONE replica set of five voting members stretched over three locations:
+# two data members in dc-a, two in dc-b, one data-bearing Witness in dc-w (priority 0, so
+# it never becomes primary). The Witness is the third vote: with it, either DC can be lost
+# and the survivors (2 + 1 = 3 of 5) still elect a primary and still acknowledge
+# w:majority writes. An Arbiter would NOT do (it votes but holds no data, so w:majority
+# could not be acknowledged by the two remaining data members).
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: mongo
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0, 1]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [2, 3]
+      - clusterName: dc-w
+        role: Witness
+        replicaIndices: [4]
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: mongo
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: FailoverGroup
+metadata:
+  name: mongo

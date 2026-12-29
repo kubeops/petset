@@ -1,0 +1,66 @@
+# Hub cluster.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: cassandra
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 6
+  serviceName: cassandra-pods
+  # Parallel: the entrypoint orders the first start itself, and a surviving DC must be
+  # able to recreate its pods while the other DC is down.
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: cassandra
+  selector:
+    matchLabels:
+      app: cassandra
+  template:
+    metadata:
+      labels:
+        app: cassandra
+    spec:
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: cassandra
+          image: cassandra:5.0
+          command: ["bash", "/scripts/cassandra-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: cql
+              containerPort: 9042
+            - name: storage
+              containerPort: 7000
+          readinessProbe:
+            exec:
+              command: ["cqlsh", "127.0.0.1", "-e", "select now() from system.local"]
+            periodSeconds: 15
+            timeoutSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/cassandra
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/cassandra-dcdr
+      volumes:
+        - name: scripts
+          configMap:
+            name: cassandra-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: cassandra-conf
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi

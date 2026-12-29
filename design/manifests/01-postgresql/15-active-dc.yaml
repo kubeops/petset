@@ -1,0 +1,11 @@
+# One per Member, written by the failover controller's agent (dr-controlplane in
+# production; the test harness plays it). The pods read it only to decide whether a
+# returning former primary may start writable. Content: the active DC's name.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-active
+  namespace: demo
+data:
+  active-dc: |
+    dc-a

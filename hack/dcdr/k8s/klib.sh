@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+
+# Copyright AppsCode Inc. and Contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Helpers for the real-cluster DC/DR tests (hack/dcdr/k8s/NN-name.sh). Source it; it sets no
+# shell options. Needs the test bed from ../setup.sh: kind clusters petset-hub, petset-dc-a,
+# petset-dc-b (OCM Members dc-a, dc-b and dc-w, where dc-w is the hub cluster itself).
+#
+# PLAYED here (a production site has real components for each, none of them PetSet's job):
+#   - the failover controller: set_marker writes the active-DC marker the way the controller's
+#     agent would, through a ManifestWork; promotions and fencing are done by the test script;
+#   - the cross-cluster pod network and DNS (see ../setup.sh and ../slice-dns.sh);
+#   - the client: writers run inside a surviving pod through kubectl exec.
+source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
+
+NS=demo
+RES=()
+BGPIDS=()
+say() { printf '  %s\n' "$*"; }
+result() {
+    RES+=("$*")
+    printf '  RESULT: %s\n' "$*"
+}
+summary() {
+    printf '\n##### SUMMARY (%s)\n' "$APP"
+    printf '%s\n' "${RES[@]}"
+}
+now() { date +%s.%N; }
+elapsed() { python3 -I -c "print('%.1f' % ($2 - $1))"; }
+until_ok() { # <seconds> <cmd...>
+    local t=$1
+    shift
+    local end=$((SECONDS + t))
+    until "$@" >/dev/null 2>&1; do
+        ((SECONDS > end)) && return 1
+        sleep 1
+    done
+}
+
+# k_init <app> <manifest dir name>
+k_init() {
+    APP=$1
+    MD=$DCDR_ROOT/design/manifests/$2
+    OUT=$DCDR_STATE/out/$1
+    rm -rf "$OUT"
+    mkdir -p "$OUT"
+    declare -gA PCTX=()
+    trap k_cleanup EXIT
+}
+k_cleanup() {
+    local p
+    for p in "${BGPIDS[@]:-}"; do [[ -n $p ]] && kill "$p" 2>/dev/null; done
+    [[ -n ${KEEP:-} ]] || k_undeploy
+}
+bg() {
+    "$@" &
+    BGPIDS+=($!)
+}
+
+# pctx <pod>: the kubectl context of the cluster that runs the pod (cached).
+pctx() {
+    local pod=$1 c
+    if [[ -z ${PCTX[$pod]:-} ]]; then
+        for c in $DCA $DCB $HUB; do
+            if kubectl --context "kind-$c" --request-timeout=5s -n $NS get pod "$pod" >/dev/null 2>&1; then
+                PCTX[$pod]=kind-$c
+                break
+            fi
+        done
+    fi
+    echo "${PCTX[$pod]:-}"
+}
+# px <pod> <cmd...>: exec in the first container of the pod
+px() {
+    local pod=$1
+    shift
+    kubectl --context "$(pctx "$pod")" -n $NS exec "$pod" -- "$@"
+}
+# pxc <pod> <container> <cmd...>
+pxc() {
+    local pod=$1 ctr=$2
+    shift 2
+    kubectl --context "$(pctx "$pod")" -n $NS exec "$pod" -c "$ctr" -- "$@"
+}
+# pk <pod>: SIGKILL the main container of the pod from its node (a container crash; the kubelet
+# restarts it). PID 1 cannot be killed from inside the pod, so this goes through the runtime.
+pk() {
+    local pod=$1 ctx node cid
+    ctx=$(pctx "$pod")
+    node=petset-${ctx#kind-petset-}-control-plane
+    cid=$(docker exec "$node" crictl ps -q --label io.kubernetes.pod.name="$pod" --label io.kubernetes.pod.namespace=$NS | head -1)
+    [[ -n $cid ]] && docker exec "$node" crictl stop --timeout 0 "$cid" >/dev/null
+}
+plogs() { kubectl --context "$(pctx "$1")" -n $NS logs "$1" "${@:2}" 2>&1; }
+# stream <name> <pod> <cmd...>: run a command in a pod in the background, its stdout to $OUT/<name>.out
+# (a writer prints one line per acknowledged write, so the file is what the client was told)
+stream() {
+    local name=$1 pod=$2
+    shift 2
+    # setsid + a pid file so that stopstream can kill the whole process group in the pod
+    kubectl --context "$(pctx "$pod")" -n $NS exec "$pod" -- setsid bash -c 'echo $$ >/tmp/stream-'"$name"'.pid; exec "$@"' _ "$@" >"$OUT/$name.out" 2>"$OUT/$name.err" &
+    BGPIDS+=($!)
+    eval "SP_$name=$! SPOD_$name=$pod"
+}
+stopstream() {
+    local v="SP_$1" pv="SPOD_$1"
+    kill "${!v}" 2>/dev/null
+    wait "${!v}" 2>/dev/null
+    px "${!pv}" bash -c "kill -TERM -- -\$(cat /tmp/stream-$1.pid)" >/dev/null 2>&1
+}
+
+# deploy <dc letters of the Members that hold pods or the marker, e.g. "a b" or "a b w">
+# Applies the support manifests (and the marker, when the design has one) to each Member
+# through a ManifestWork, then the PlacementPolicy, FailoverGroup and PetSets to the hub.
+deploy() {
+    local d
+    hubk create ns $NS --dry-run=client -o yaml | hubk apply -f - >/dev/null
+    for d in "$@"; do
+        mwork "$APP-support" "dc-$d" "$MD/10-support.yaml"
+        [[ -f $MD/15-active-dc.yaml ]] && mwork "$APP-active" "dc-$d" "$MD/15-active-dc.yaml"
+    done
+    for d in "$@"; do wait_for 120 "namespace on dc-$d" dck "$d" get ns $NS; done
+    hubk apply -f "$MD/00-placement.yaml" >/dev/null
+    hubk apply -f "$MD/20-petset.yaml" >/dev/null
+    start_dns
+}
+k_undeploy() {
+    hubk delete -f "$MD/20-petset.yaml" --ignore-not-found --wait=false >/dev/null 2>&1
+    hubk delete -f "$MD/00-placement.yaml" --ignore-not-found >/dev/null 2>&1
+    hubk -n dc-a delete manifestwork --all --wait=false >/dev/null 2>&1
+    hubk -n dc-b delete manifestwork --all --wait=false >/dev/null 2>&1
+    hubk -n dc-w delete manifestwork --all --wait=false >/dev/null 2>&1
+}
+start_dns() { bg "$DCDR_ROOT/hack/dcdr/slice-dns.sh" $NS; }
+
+# set_marker <dc a|b|w> <active dc name e.g. dc-b>: PLAYED failover controller writing the
+# active-DC marker of one Member (through a ManifestWork, like the real one)
+set_marker() {
+    local f=$OUT/active-$1.yaml
+    sed -E "s/^(    )dc-[ab]\$/\1$2/" "$MD/15-active-dc.yaml" >"$f"
+    mwork "$APP-active" "dc-$1" "$f"
+}
+
+# stop_dc / start_dc <a|b>: power off / on the whole Member cluster (its node container)
+stop_dc() { docker kill "petset-dc-$1-control-plane" >/dev/null; }
+routes() {
+    local from to
+    declare -A SUBNET=([$HUB]=10.241.0.0/16 [$DCA]=10.242.0.0/16 [$DCB]=10.243.0.0/16)
+    for from in $HUB $DCA $DCB; do
+        docker inspect -f '{{.State.Running}}' "$from-control-plane" 2>/dev/null | grep -q true || continue
+        for to in $HUB $DCA $DCB; do
+            [[ $from == "$to" ]] && continue
+            docker inspect -f '{{.State.Running}}' "$to-control-plane" 2>/dev/null | grep -q true || continue
+            docker exec "$from-control-plane" ip route replace "${SUBNET[$to]}" via "$(node_ip $to)"
+        done
+    done
+}
+start_dc() {
+    docker start "petset-dc-$1-control-plane" >/dev/null
+    until_ok 240 dck "$1" get nodes || return 1
+    routes
+    until_ok 240 bash -c "kubectl --context kind-petset-dc-$1 get nodes --no-headers | grep -q ' Ready'"
+}
+mc_available() { # <dc>: the hub's view of the ManagedCluster
+    hubk get managedcluster "dc-$1" -o jsonpath='{.status.conditions[?(@.type=="ManagedClusterConditionAvailable")].status}'
+}

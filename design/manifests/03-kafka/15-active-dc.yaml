@@ -1,0 +1,10 @@
+# One per Member, written by the failover controller's agent. The mm2 pod of the ACTIVE
+# DC idles; the mm2 pod of the passive DC mirrors from the active one.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-active
+  namespace: demo
+data:
+  active-dc: |
+    dc-a

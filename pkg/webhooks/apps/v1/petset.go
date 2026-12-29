@@ -131,7 +131,7 @@ func (w *PetSetCustomWebhook) ValidateCreate(ctx context.Context, obj runtime.Ob
 	petsetlog.Info("validate create", "name", ps.Name)
 
 	// TODO(user): fill in your validation logic upon object creation.
-	return nil, w.validatePlacementPolicy(ctx, ps)
+	return w.validatePlacementPolicy(ctx, ps)
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
@@ -146,7 +146,7 @@ func (w *PetSetCustomWebhook) ValidateUpdate(ctx context.Context, old, newObj ru
 		return nil, nil
 	}
 	// TODO(user): fill in your validation logic upon object update.
-	return nil, w.validatePlacementPolicy(ctx, ps)
+	return w.validatePlacementPolicy(ctx, ps)
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type
@@ -161,12 +161,12 @@ func (w *PetSetCustomWebhook) ValidateDelete(ctx context.Context, obj runtime.Ob
 	return nil, nil
 }
 
-func (w *PetSetCustomWebhook) validatePlacementPolicy(ctx context.Context, set *api.PetSet) error {
+func (w *PetSetCustomWebhook) validatePlacementPolicy(ctx context.Context, set *api.PetSet) (admission.Warnings, error) {
 	if !set.Spec.Distributed || set.Spec.Replicas == nil {
-		return nil
+		return nil, nil
 	}
 	if set.Spec.PodPlacementPolicy == nil {
-		return fmt.Errorf("no PodPlacementPolicy defined for Distributed PetSet %q/%q", set.Namespace, set.Name)
+		return nil, fmt.Errorf("no PodPlacementPolicy defined for Distributed PetSet %q/%q", set.Namespace, set.Name)
 	}
 	pp := &api.PlacementPolicy{}
 	err := w.DefaultClient.Get(ctx, types.NamespacedName{
@@ -174,15 +174,15 @@ func (w *PetSetCustomWebhook) validatePlacementPolicy(ctx context.Context, set *
 		Name:      set.Spec.PodPlacementPolicy.Name,
 	}, pp)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if pp.Spec.ClusterSpreadConstraint == nil || pp.Spec.ClusterSpreadConstraint.DistributionRules == nil {
-		return fmt.Errorf("expected an OCM cluster spec for distributed petset in the %v/%v: %v, but got none", api.GroupName, api.ResourceKindPlacementPolicy, pp.Name)
+		return nil, fmt.Errorf("expected an OCM cluster spec for distributed petset in the %v/%v: %v, but got none", api.GroupName, api.ResourceKindPlacementPolicy, pp.Name)
 	}
 	// Validate the DC/DR failover policy and per-DC roles (Member/Arbiter/Witness).
 	// No-op when the policy is not a DC/DR policy (FailoverPolicy unset).
 	if err := pp.Spec.ClusterSpreadConstraint.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 	cSum := 0
 	m := make(map[int32]struct{})
@@ -193,7 +193,7 @@ func (w *PetSetCustomWebhook) validatePlacementPolicy(ctx context.Context, set *
 		}
 	}
 	if cSum < int(*set.Spec.Replicas) {
-		return fmt.Errorf("expected at least %d replicas in the placementPolicy %v, but got totalReplicas = %d", set.Spec.Replicas, pp.Name, cSum)
+		return nil, fmt.Errorf("expected at least %d replicas in the placementPolicy %v, but got totalReplicas = %d", set.Spec.Replicas, pp.Name, cSum)
 	}
 	missing := make([]int32, 0)
 	for i := 0; i < int(*set.Spec.Replicas); i++ {
@@ -202,7 +202,25 @@ func (w *PetSetCustomWebhook) validatePlacementPolicy(ctx context.Context, set *
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("missing replica index %v at placementpolicy: %v", missing, pp.Name)
+		return nil, fmt.Errorf("missing replica index %v at placementpolicy: %v", missing, pp.Name)
+	}
+	return dcdrWarnings(set, pp), nil
+}
+
+// dcdrWarnings returns advice for a PetSet whose PlacementPolicy has a failoverPolicy
+// (a DC/DR deployment). It never rejects: existing deployments keep working.
+//
+// OrderedReady (the default) never creates ordinal N while a lower ordinal is not Ready.
+// The low ordinals live in one data center and the high ones in another, so when the first
+// is lost the surviving data center cannot recreate a pod it loses (a node failure during a
+// DC outage is exactly then). Parallel does not have the constraint.
+func dcdrWarnings(set *api.PetSet, pp *api.PlacementPolicy) admission.Warnings {
+	cs := pp.Spec.ClusterSpreadConstraint
+	if cs == nil || cs.FailoverPolicy == nil {
+		return nil
+	}
+	if set.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+		return admission.Warnings{fmt.Sprintf("PetSet %s/%s uses podManagementPolicy %q with PlacementPolicy %q, which has a failoverPolicy: with OrderedReady the surviving data center cannot recreate a pod while the other data center's lower ordinals are not Ready. Use Parallel", set.Namespace, set.Name, set.Spec.PodManagementPolicy, pp.Name)}
 	}
 	return nil
 }
