@@ -112,7 +112,10 @@ log "rebuild A as a mirror of B: delete the stale topic, flip dc-a's marker so m
 kc kafka-0 kafka-topics.sh --bootstrap-server $BA --delete --topic orders 2>&1 | tail -1
 sleep 8
 set_marker a dc-b backfill
-for i in $(seq 1 90); do [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && [ "$(endoffsets kafka-3 $BB)" != 0 ] && break; sleep 4; done
+for i in $(seq 1 90); do
+    [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && [ "$(endoffsets kafka-3 $BB)" != 0 ] && break
+    sleep 4
+done
 say "rebuild: A end offsets $(endoffsets kafka-0 $BA), B $(endoffsets kafka-3 $BB) after $i polls"
 set_marker a dc-b
 dump kafka-0 "$BA" "$OUT/A.values"
@@ -138,7 +141,10 @@ until_ok 90 bash -c "grep -q producer_send_success $OUT/p3.out"
 T4=$(now)
 result "planned switchover to dc-a: producers stopped to first acknowledged write on A $(elapsed $T3 $T4) s (includes a fixed 70 s wait for the markers to reach the pods and mm2-1 to restart)"
 T5=$(now)
-for i in $(seq 1 90); do [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && break; sleep 4; done
+for i in $(seq 1 90); do
+    [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && break
+    sleep 4
+done
 result "mirror A to B caught up $(elapsed $T4 $(now)) s after the first write on A (end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB))"
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"

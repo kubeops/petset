@@ -234,6 +234,10 @@ done
 sleep 30
 F0=$(fingerprint $(gprimary a))
 ok=1
-for p in $A $B; do f=$(fingerprint $p); say "$p: $f  state=$(state $p)"; [ "$f" = "$F0" ] || ok=0; done
+for p in $A $B; do
+    f=$(fingerprint $p)
+    say "$p: $f  state=$(state $p)"
+    [ "$f" = "$F0" ] || ok=0
+done
 result "all six members hold identical data (count + md5 of ids): $([ $ok = 1 ] && echo YES || echo NO)"
 summary
