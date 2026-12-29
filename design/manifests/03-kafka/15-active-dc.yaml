@@ -1,5 +1,6 @@
 # One per Member, written by the failover controller's agent. The mm2 pod of the ACTIVE
-# DC idles; the mm2 pod of the passive DC mirrors from the active one.
+# DC idles; the mm2 pod of the passive DC mirrors from the active one. An optional second key,
+# backfill, makes a mirror that starts now copy from the beginning (rebuilding an empty cluster).
 apiVersion: v1
 kind: ConfigMap
 metadata:

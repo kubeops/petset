@@ -32,6 +32,7 @@ my() {
     shift
     if [ -n "${MYERR:-}" ]; then px "$p" mysql -uroot -p$PW -h127.0.0.1 -Nse "$*" 2>&1 | grep -v "Using a password"; else px "$p" mysql -uroot -p$PW -h127.0.0.1 -Nse "$*" 2>/dev/null; fi
 }
+isonline() { [ "$(state "$1")" = ONLINE ]; }
 state() { my "$1" "select member_state from performance_schema.replication_group_members where member_id=@@server_uuid" || echo DOWN; }
 gprimary() { # <a|b>: the primary of one group, from any live member
     local ms
@@ -156,7 +157,7 @@ for i in $(seq 1 90); do
 done
 T6=$(now)
 result "gr-b lost its primary $PB: the group elected ${np:-NONE} after $(elapsed $T5 $T6) s (inside the DC, no controller involved; clients must reconnect)"
-until_ok 180 bash -c "[ \"$(state $PB)\" = ONLINE ]"
+until_ok 180 isonline $PB
 say "$PB state after the container restart: $(state $PB)"
 stopstream w2
 PB=$(gprimary b)
@@ -219,13 +220,20 @@ sleep 15
 result "planned switchover: w3 was told $(acked w3 | wc -l) ids were committed, $(missing w3 $PA) absent on gr-a (expected 0)"
 
 log "final consistency across all six pods"
-sleep 15
+stopstream w4
+sleep 20
+for p in $A $B; do
+    if [ "$(state $p)" != ONLINE ]; then
+        result "FINDING: $p is $(state $p) after the failback; its log: $(plogs $p --tail=300 | grep -iE 'error|expel|offline|channel' | tail -n 6 | cut -c1-240 | tr '\n' '|')"
+        say "PLAYED agent: give $p the plain channel 'dr' the group carries, then rejoin"
+        case $p in mysql-[012]) SRC=mysql-3 ;; *) SRC=mysql-0 ;; esac
+        my $p "stop group_replication; change replication source to source_host='$SRC.$DOM', source_port=3306, source_user='repl', source_password='$PW', source_auto_position=1, get_source_public_key=1 for channel 'dr'; start group_replication" >/dev/null
+        until_ok 300 isonline $p
+    fi
+done
+sleep 30
 F0=$(fingerprint $(gprimary a))
 ok=1
-for p in $A $B; do
-    f=$(fingerprint $p)
-    say "$p: $f  state=$(state $p)"
-    [ "$f" = "$F0" ] || ok=0
-done
+for p in $A $B; do f=$(fingerprint $p); say "$p: $f  state=$(state $p)"; [ "$f" = "$F0" ] || ok=0; done
 result "all six members hold identical data (count + md5 of ids): $([ $ok = 1 ] && echo YES || echo NO)"
 summary

@@ -73,7 +73,7 @@ stop_dc a
 sleep 1
 log "PLAYED failover controller: dc-b becomes active; clients move to cluster B"
 set_marker b dc-b
-producer p2 kafka-3 "$BB" 2 100000
+producer p2 kafka-3 "$BB" 2 1500
 until_ok 90 bash -c "grep -q producer_send_success $OUT/p2.out"
 T1=$(now)
 result "kill to first acknowledged write on cluster B (clients re-pointed at once by the played controller): $(elapsed $T0 $T1) s (no promotion step: cluster B was already writable)"
@@ -111,8 +111,10 @@ say "mm2-0 (dc-a) says: $(plogs mm2-0 | grep 'mm2:' | tail -1)"
 log "rebuild A as a mirror of B: delete the stale topic, flip dc-a's marker so mm2-0 mirrors B to A"
 kc kafka-0 kafka-topics.sh --bootstrap-server $BA --delete --topic orders 2>&1 | tail -1
 sleep 8
+set_marker a dc-b backfill
+for i in $(seq 1 90); do [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && [ "$(endoffsets kafka-3 $BB)" != 0 ] && break; sleep 4; done
+say "rebuild: A end offsets $(endoffsets kafka-0 $BA), B $(endoffsets kafka-3 $BB) after $i polls"
 set_marker a dc-b
-sleep 70
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"
 say "A and B now: $(wc -l <"$OUT/A.values") / $(wc -l <"$OUT/B.values") records; A minus B: $(comm -23 "$OUT/A.values" "$OUT/B.values" | wc -l); B minus A: $(comm -13 "$OUT/A.values" "$OUT/B.values" | wc -l)"
@@ -127,7 +129,7 @@ for i in $(seq 1 60); do
 done
 say "end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB)"
 T3=$(now)
-kc kafka-3 kafka-topics.sh --bootstrap-server $BB --delete --topic mm2-offsets.dcb.internal 2>&1 | tail -1
+kc kafka-3 kafka-topics.sh --bootstrap-server $BB --delete --topic mm2-offsets.dca.internal 2>&1 | tail -1
 set_marker a dc-a
 set_marker b dc-a
 sleep 70
@@ -135,7 +137,9 @@ producer p3 kafka-0 "$BA" 3 3000
 until_ok 90 bash -c "grep -q producer_send_success $OUT/p3.out"
 T4=$(now)
 result "planned switchover to dc-a: producers stopped to first acknowledged write on A $(elapsed $T3 $T4) s (includes a fixed 70 s wait for the markers to reach the pods and mm2-1 to restart)"
-sleep 40
+T5=$(now)
+for i in $(seq 1 90); do [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && break; sleep 4; done
+result "mirror A to B caught up $(elapsed $T4 $(now)) s after the first write on A (end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB))"
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"
 acked p3 >"$OUT/p3.acked"

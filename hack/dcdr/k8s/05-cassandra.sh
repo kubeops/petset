@@ -26,7 +26,7 @@ k_init cassandra 05-cassandra
 DOM=cassandra-pods.demo.svc.slice.local
 HA="cassandra-0.$DOM,cassandra-1.$DOM,cassandra-2.$DOM"
 HB="cassandra-3.$DOM,cassandra-4.$DOM,cassandra-5.$DOM"
-ZIP=/opt/cassandra/lib/cassandra-driver-internal-only-3.29.0.zip
+ZIP=/opt/cassandra/lib
 cq() {
     local p=$1
     shift
@@ -36,7 +36,7 @@ un() { px "$1" nodetool status 2>/dev/null | grep -c '^UN'; }
 WPY=$(
     base64 -w0 <<'EOT'
 import sys, os, time
-sys.path.insert(0, os.environ["ZIP"])
+for z in ("cassandra-driver-internal-only-3.29.0.zip/cassandra-driver-3.29.0", "pyasyncore-1.0.5-py3-none-any.zip", "geomet-0.1.0.zip", "wcwidth-0.2.5-py2.py3-none-any.zip"): sys.path.insert(0, os.environ["ZIP"] + "/" + z)
 from cassandra.cluster import Cluster, ExecutionProfile, EXEC_PROFILE_DEFAULT
 from cassandra.policies import DCAwareRoundRobinPolicy
 from cassandra import ConsistencyLevel
@@ -58,10 +58,10 @@ EOT
 writer() { # <name> <pod> <hosts> <local dc> <consistency> <start> <count>
     stream "$1" "$2" env ZIP=$ZIP PY="$WPY" H="$3" DC="$4" CL="$5" S="$6" C="$7" N="$1" bash -c 'echo $PY | base64 -d >/tmp/w-$N.py; exec python3 /tmp/w-$N.py'
 }
-acked() { grep -E '^[0-9]+$' "$OUT/$1.out" | sort -un; }
+acked() { grep -E '^[0-9]+$' "$OUT/$1.out" | sort -u; }
 nfail() { grep -c '^FAIL' "$OUT/$1.err"; }
 ids() { # <pod> <CL> <outfile>
-    px "$1" cqlsh 127.0.0.1 --no-color --request-timeout=120 -e "CONSISTENCY $2; PAGING OFF; select id from app.t;" 2>/dev/null | grep -E '^ *[0-9]+ *$' | tr -d ' ' | sort -un >"$3"
+    px "$1" cqlsh 127.0.0.1 --no-color --request-timeout=120 -e "CONSISTENCY $2; PAGING OFF; select id from app.t;" 2>/dev/null | grep -E '^ *[0-9]+ *$' | tr -d ' ' | sort -u >"$3"
 }
 
 log "deploy: 6 nodes, two Cassandra DCs (design/manifests/05-cassandra); nodes bootstrap one at a time"
@@ -92,8 +92,10 @@ writer lb cassandra-3 "$HB" dcb LOCAL_QUORUM 2000001 100000
 until_ok 90 bash -c "grep -qE '^[0-9]+\$' $OUT/lb.out"
 T1=$(now)
 result "kill to first acknowledged LOCAL_QUORUM write in dcb (client started in dcb at once): $(elapsed $T0 $T1) s; no promotion, no election, no controller"
+writer eqb cassandra-3 "$HB" dcb EACH_QUORUM 4000001 300
 sleep 25
-say "eq writer (EACH_QUORUM) failures after the kill: $(nfail eq)  acked: $(acked eq | wc -l); lq acked $(acked lq | wc -l) (its dca coordinators are gone)"
+result "EACH_QUORUM writer started in dcb while dca is down: $(nfail eqb) failed, $(acked eqb | wc -l) acknowledged (EACH_QUORUM needs a quorum in both DCs, so it must fail now)"
+say "eq writer (EACH_QUORUM, ran in dca) failures after the kill: $(nfail eq)  acked: $(acked eq | wc -l); lq acked $(acked lq | wc -l) (its dca coordinators are gone)"
 ids cassandra-3 LOCAL_QUORUM "$OUT/B.ids"
 LQ_MISS=$(comm -23 <(acked lq) "$OUT/B.ids" | wc -l)
 EQ_MISS=$(comm -23 <(acked eq) "$OUT/B.ids" | wc -l)
@@ -115,15 +117,16 @@ for i in 1 2 3 4 5 6 7 8; do
     [ "$(comm -23 <(acked lq) "$OUT/B.ids" | wc -l)" = 0 ] && [ "$(comm -23 <(acked lb) "$OUT/A.ids" | wc -l)" = 0 ] && break
     sleep 15
 done
+stopstream lb
+sleep 3
 log "nodetool repair of the keyspace from one node per DC (anti-entropy for what hints did not cover)"
 px cassandra-0 nodetool repair app >/dev/null 2>&1
 px cassandra-3 nodetool repair app >/dev/null 2>&1
 ids cassandra-0 ALL "$OUT/ALL.ids"
-ALL=$(sort -un <(acked lq) <(acked eq) <(acked lb))
+ALL=$(sort -u <(acked lq) <(acked eq) <(acked lb) <(acked eqb))
 result "after hints and repair every acknowledged write is present at CL ALL: the union of acknowledged ids is $(echo "$ALL" | wc -l), found $(wc -l <"$OUT/ALL.ids"), acknowledged but missing: $(comm -23 <(echo "$ALL") "$OUT/ALL.ids" | wc -l)"
 
 log "FAILBACK / planned switchover: nothing moves; clients simply go back to dca"
-stopstream lb
 stopstream lq
 stopstream eq
 writer la cassandra-0 "$HA" dca LOCAL_QUORUM 3000001 3000
@@ -132,5 +135,5 @@ ids cassandra-3 LOCAL_QUORUM "$OUT/B.ids"
 result "planned switchover (clients back in dca): la was told $(acked la | wc -l), $(comm -23 <(acked la) "$OUT/B.ids" | wc -l) absent in dcb after 25 s (the cross-DC copy is asynchronous to the acknowledgement, so this is the lag window, not loss)"
 sleep 20
 ids cassandra-0 ALL "$OUT/ALL.ids"
-result "final at CL ALL: $(wc -l <"$OUT/ALL.ids") ids; acknowledged but missing: $(comm -23 <(sort -un <(acked lq) <(acked eq) <(acked lb) <(acked la)) "$OUT/ALL.ids" | wc -l)"
+result "final at CL ALL: $(wc -l <"$OUT/ALL.ids") ids; acknowledged but missing: $(comm -23 <(sort -u <(acked lq) <(acked eq) <(acked lb) <(acked eqb) <(acked la)) "$OUT/ALL.ids" | wc -l)"
 summary

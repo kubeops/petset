@@ -101,8 +101,11 @@ type ClusterSpreadConstraint struct {
 
 type DistributionRule struct {
 	// +kubebuilder:validation:MaxLength=253
-	ClusterName      string      `json:"clusterName"`
-	ReplicaIndices   []int32     `json:"replicaIndices"`
+	ClusterName string `json:"clusterName"`
+	// ReplicaIndices lists the pod ordinals placed in this cluster. It is empty
+	// for an Arbiter, which holds no pod.
+	// +optional
+	ReplicaIndices   []int32     `json:"replicaIndices,omitempty"`
 	StorageClassName string      `json:"storageClassName,omitempty"`
 	Monitoring       *Monitoring `json:"monitoring,omitempty"`
 

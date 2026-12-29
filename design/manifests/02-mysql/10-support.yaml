@@ -81,7 +81,7 @@ data:
       until mysqladmin -uroot -p"$PW" -h127.0.0.1 ping >/dev/null 2>&1; do sleep 2; done
       if [ ! -e /var/lib/mysql/.dcdr-joined ]; then
         log "first start: local users (not binlogged), then form or join the group"
-        q "set sql_log_bin=0; reset binary logs and gtids; create user if not exists 'repl'@'%' identified by '$PW'; grant replication slave, backup_admin, clone_admin, group_replication_stream on *.* to 'repl'@'%'; grant select on performance_schema.* to 'repl'@'%'; create user if not exists 'app'@'%' identified by '$PW'; grant all on app.* to 'app'@'%'"
+        q "set sql_log_bin=0; reset binary logs and gtids; create user if not exists 'repl'@'%' identified by '$PW'; grant replication slave, backup_admin, clone_admin, group_replication_stream, connection_admin on *.* to 'repl'@'%'; grant select on performance_schema.* to 'repl'@'%'; create user if not exists 'app'@'%' identified by '$PW'; grant all on app.* to 'app'@'%'"
         q "change replication source to source_user='repl', source_password='$PW', get_source_public_key=1 for channel 'group_replication_recovery'"
         q "set persist group_replication_recovery_get_public_key=ON"
         if [ "$ROLE" = bootstrap ]; then bootstrap; else

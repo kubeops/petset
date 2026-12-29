@@ -109,8 +109,12 @@ data:
     refresh.topics.interval.seconds = 5
     refresh.groups.interval.seconds = 5
     offset.lag.max = 10
-    # latest, not earliest: MM2 resumes by its stored offsets, and after a direction reversal a stale
-    # offset replays the tail. A fresh start must begin at the end; backfill is a deliberate one-off.
+    # latest by default: MM2 resumes by its stored offsets, and a fresh start (after a planned switchover
+    # that deleted the stale offsets topic) must begin at the end, or it replays the whole topic and
+    # duplicates it (found by the kafka test: 1500 duplicates). Rebuilding a returning cluster that is
+    # EMPTY is the opposite case: it needs a one-off backfill, so the marker ConfigMap carries a
+    # "backfill" key while that rebuild runs (found by the kafka test: with latest the rebuilt cluster
+    # stayed empty while the source held 3111 records).
     $SRC.consumer.auto.offset.reset = latest
     tasks.max = 6
     EOT
@@ -121,7 +125,10 @@ data:
       if [ "$ACTIVE" = "$MYDC" ]; then
         if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo "mm2: $MYDC is active, stopping mirror"; kill "$PID"; wait "$PID"; PID=; fi
       elif [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
-        echo "mm2: $MYDC is passive, mirroring $SRC -> $DST"
+        # decided at each launch, so a backfill key that appears while the pod idles is honored
+        RESET=latest; [ -s /etc/kafka-active/backfill ] && RESET=earliest
+        sed -i "s/^\\(.*consumer.auto.offset.reset = \\).*/\\1$RESET/" /tmp/mm2.properties
+        echo "mm2: $MYDC is passive, mirroring $SRC -> $DST (offset reset $RESET)"
         /opt/kafka/bin/connect-mirror-maker.sh /tmp/mm2.properties & PID=$!
       fi
       sleep 3

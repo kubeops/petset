@@ -109,8 +109,9 @@ plogs() { kubectl --context "$(pctx "$1")" -n $NS logs "$1" "${@:2}" 2>&1; }
 stream() {
     local name=$1 pod=$2
     shift 2
-    # setsid + a pid file so that stopstream can kill the whole process group in the pod
-    kubectl --context "$(pctx "$pod")" -n $NS exec "$pod" -- setsid bash -c 'echo $$ >/tmp/stream-'"$name"'.pid; exec "$@"' _ "$@" >"$OUT/$name.out" 2>"$OUT/$name.err" &
+    # job control (set -m) gives the command its own process group, recorded in a pid file, so that
+    # stopstream can kill the whole group in the pod (no setsid needed: not every image has it)
+    kubectl --context "$(pctx "$pod")" -n $NS exec "$pod" -- bash -c 'set -m; "$@" & echo $! >/tmp/stream-'"$name"'.pid; wait' _ "$@" >"$OUT/$name.out" 2>"$OUT/$name.err" &
     BGPIDS+=($!)
     eval "SP_$name=$! SPOD_$name=$pod"
 }
@@ -126,6 +127,11 @@ stopstream() {
 # through a ManifestWork, then the PlacementPolicy, FailoverGroup and PetSets to the hub.
 deploy() {
     local d
+    # the previous run's ManifestWorks (and with them the namespace) may still be deleting
+    for d in a b w; do
+        wait_for 300 "no ManifestWork left for dc-$d" bash -c "[ -z \"\$(kubectl --context kind-petset-hub -n dc-$d get manifestwork -o name)\" ]"
+    done
+    for d in a b; do wait_for 300 "namespace gone on dc-$d" bash -c "! kubectl --context kind-petset-dc-$d get ns $NS"; done
     hubk create ns $NS --dry-run=client -o yaml | hubk apply -f - >/dev/null
     for d in "$@"; do
         mwork "$APP-support" "dc-$d" "$MD/10-support.yaml"
@@ -150,6 +156,7 @@ start_dns() { bg "$DCDR_ROOT/hack/dcdr/slice-dns.sh" $NS; }
 set_marker() {
     local f=$OUT/active-$1.yaml
     sed -E "s/^(    )dc-[ab]\$/\1$2/" "$MD/15-active-dc.yaml" >"$f"
+    [[ ${3:-} == backfill ]] && printf '  backfill: "1"\n' >>"$f"
     mwork "$APP-active" "dc-$1" "$f"
 }
 

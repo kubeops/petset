@@ -131,6 +131,6 @@ log "petset controller (built from this tree)"
 printf 'FROM scratch\nCOPY petset /petset\nENTRYPOINT ["/petset"]\n' >"$DCDR_STATE/Dockerfile"
 docker build -q -t $IMG -f "$DCDR_STATE/Dockerfile" "$DCDR_STATE" >/dev/null
 kind load docker-image $IMG --name $HUB
-hubk apply -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_petsets.yaml" -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_placementpolicies.yaml" -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_failovergroups.yaml" >/dev/null
+hubk apply --server-side --force-conflicts -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_petsets.yaml" -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_placementpolicies.yaml" -f "$DCDR_ROOT/crds/apps.k8s.appscode.com_failovergroups.yaml" >/dev/null
 "$(dirname "${BASH_SOURCE[0]}")/deploy-petset.sh"
 log "setup done"

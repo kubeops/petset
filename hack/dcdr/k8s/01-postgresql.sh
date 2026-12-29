@@ -84,7 +84,12 @@ T1=$(now)
 writer w2 pg-2 200001 100000
 until_ok 30 bash -c "grep -qE '^[0-9]+\$' $OUT/w2.out"
 T2=$(now)
-say "pg-3 follows pg-2 already (cascade): upstream $(pq pg-3 'select sender_host from pg_stat_wal_receiver')"
+say "pg-3 before the repoint: upstream '$(pq pg-3 'select sender_host from pg_stat_wal_receiver')' (it was cloned from pg-0, not cascaded)"
+log "PLAYED agent: repoint pg-3 (and pg-1 when it is back) to the new primary"
+pq pg-3 "alter system set primary_conninfo='host=pg-2.pg-pods.demo.svc.slice.local user=repl password=$PW'" >/dev/null
+pq pg-3 'select pg_reload_conf()' >/dev/null
+until_ok 60 bash -c "[ -n \"\$(kubectl --context $(pctx pg-3) -n $NS exec pg-3 -- env PGPASSWORD=$PW psql -h 127.0.0.1 -U postgres -Atc 'select sender_host from pg_stat_wal_receiver')\" ]"
+say "pg-3 after the repoint: upstream $(pq pg-3 'select sender_host from pg_stat_wal_receiver')"
 result "promotion procedure (kill to pg-2 writable): $(elapsed $T0 $T1) s; kill to first acknowledged write: $(elapsed $T0 $T2) s (excludes failure DETECTION; the played controller acts at once)"
 result "unplanned loss: w1 was told $(acked w1 | wc -l) ids were committed, $(missing w1 pg-2) of them absent on the new primary (async replication, the unreplicated tail)"
 say "PetSet status during the outage (stale feedback of the dead Member): $(hubk -n $NS get petset pg --no-headers)"
@@ -98,7 +103,7 @@ until_ok 300 isstandby pg-0 || {
     plogs pg-0 | tail -20
 }
 T4=$(now)
-result "pg-0 (old primary) back as a standby of $(pq pg-0 'select sender_host from pg_stat_wal_receiver'): $(elapsed $T3 $T4) s after the node was started (pg_rewind in the entrypoint; the dead Member's last writes: $(plogs pg-0 | grep -c 'rewinding') rewind(s))"
+result "pg-0 (old primary) back as a standby of $(pq pg-0 'select sender_host from pg_stat_wal_receiver'): $(elapsed $T3 $T4) s after the node was started (pg_rewind in the entrypoint)"
 say "pg-0 log: $(plogs pg-0 | grep 'pg-entry' | tail -3 | tr '\n' '|')"
 until_ok 300 isstandby pg-1
 say "pg-1 follows: $(pq pg-1 'select sender_host from pg_stat_wal_receiver')"

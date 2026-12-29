@@ -180,6 +180,9 @@ spec:
                               type: object
                           type: object
                         replicaIndices:
+                          description: |-
+                            ReplicaIndices lists the pod ordinals placed in this cluster. It is empty
+                            for an Arbiter, which holds no pod.
                           items:
                             format: int32
                             type: integer
@@ -201,7 +204,6 @@ spec:
                           type: string
                       required:
                       - clusterName
-                      - replicaIndices
                       type: object
                     maxItems: 32
                     type: array
