@@ -81,7 +81,10 @@ When a sliceName is specified in a ServiceExport, the KubeSlice worker controlle
 
 So, the project field is not required in the placementPolicy API . But if want to validate whether the clusters specified in the placementPolicy are included in the SliceConfig's cluster list then we need to include the project name as well.
 */
+// +kubebuilder:validation:XValidation:rule="!has(self.failoverPolicy) || !has(self.failoverPolicy.initialActiveDC) || self.failoverPolicy.initialActiveDC == '' || self.distributionRules.exists(r, r.clusterName == self.failoverPolicy.initialActiveDC && (!has(r.role) || r.role == '' || r.role == 'Member'))",message="failoverPolicy.initialActiveDC must be the clusterName of a distributionRule whose role is Member (or empty)"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.failoverPolicy) || !has(oldSelf.failoverPolicy.initialActiveDC) || oldSelf.failoverPolicy.initialActiveDC == '' || (has(self.failoverPolicy) && has(self.failoverPolicy.initialActiveDC) && self.failoverPolicy.initialActiveDC == oldSelf.failoverPolicy.initialActiveDC)",message="failoverPolicy.initialActiveDC is immutable once set"
 type ClusterSpreadConstraint struct {
+	// +kubebuilder:validation:MaxItems=32
 	DistributionRules []DistributionRule `json:"distributionRules"`
 	Slice             KubeSliceConfig    `json:"slice"`
 
@@ -93,6 +96,7 @@ type ClusterSpreadConstraint struct {
 }
 
 type DistributionRule struct {
+	// +kubebuilder:validation:MaxLength=253
 	ClusterName      string      `json:"clusterName"`
 	ReplicaIndices   []int32     `json:"replicaIndices"`
 	StorageClassName string      `json:"storageClassName,omitempty"`
@@ -147,6 +151,23 @@ type FailoverPolicy struct {
 	// object only adds ordering (dependsOn) and status.
 	// +optional
 	FailoverGroupRef *v1.LocalObjectReference `json:"failoverGroupRef,omitempty"`
+
+	// InitialActiveDC names the data center that becomes active when the DC/DR
+	// deployment is first created. It must be the clusterName of a distribution
+	// rule whose role is Member (or empty). Until the first bootstrap completes,
+	// only this data center contends for the primary DC Lease, so a fresh database
+	// is initialized in exactly one data center. If it is down at create time the
+	// deployment waits for it; there is no fallback to another data center.
+	//
+	// It applies to the first bootstrap only. After that every Member contends as
+	// usual and there is no preference for, or automatic failback to, this data
+	// center. When several PlacementPolicies share a failover group, the value
+	// that is present when the group's Lease is created wins; later disagreement
+	// is reported, never acted on. When empty, the first Member to acquire the
+	// Lease becomes active. Immutable once set.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	InitialActiveDC string `json:"initialActiveDC,omitempty"`
 }
 
 type Monitoring struct {
