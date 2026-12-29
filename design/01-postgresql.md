@@ -14,7 +14,7 @@ flowchart LR
   end
   subgraph B["dc-b (Member), passive"]
     P2[("pg-2<br/>standby, the one WAN stream")]
-    P3[("pg-3<br/>standby, cascades from pg-2")]
+    P3[("pg-3<br/>standby, repointed to pg-2 by the agent")]
     P2 --> P3
   end
   P0 == "async WAL stream (one copy over the WAN)" ==> P2
@@ -47,7 +47,7 @@ database and never leads it.
 | Recreate a pod of the surviving DC while the other DC is down | PetSet, **only with `podManagementPolicy: Parallel`** (see Limits; the webhook warns otherwise) |
 | Refuse a spec that leaves an ordinal without a cluster | PetSet webhook (`validatePlacementPolicy`) |
 | Say which DC is active: one Lease, moved with a majority of three votes | failover controller (dr-controlplane), **not PetSet** |
-| Bootstrap exactly one primary, clone the standbys, cascade inside a DC | database operator or agent. Here: `pg-entry.sh` (played) |
+| Bootstrap exactly one primary, clone the standbys, repoint every standby after a promotion | database operator or agent. Here: `pg-entry.sh` (played) |
 | Promote a standby, repoint the others | database operator or agent. Here: the test script (played) |
 | Fence a returning old primary, rewind it | database operator or agent. Here: `pg-entry.sh` (played) |
 | Deliver Namespace, headless Service, ConfigMaps, Secret to each Member | ManifestWork or ManifestWorkReplicaSet, written by you; PetSet delivers only pods and claims |
@@ -183,7 +183,7 @@ Supporting objects, applied to **each** Member (not by PetSet): [10-support.yaml
 1. `dc-a` disappears. The failover controller loses the `dc-a` health Lease; with `dc-b` and the third vote
    it holds a majority of two, moves the primary-DC Lease to `dc-b`, and writes `dc-b` into the marker of the
    Member it can still reach.
-2. The agent promotes `pg-2` (`pg_ctl promote`). `pg-3` already follows `pg-2`, so nothing else moves.
+2. The agent promotes `pg-2` (`pg_ctl promote`) and repoints the other standbys (`primary_conninfo`) to it. In the real run `pg-3` was **not** cascading from `pg-2`: it was cloned while `pg-2` was still cloning, so the script fell back to the primary. It lost its upstream with the primary and stayed silent until the agent repointed it.
 3. The application tier follows the Lease (its FailoverGroup `dependsOn` this one).
 
 PetSet does nothing in these steps. Its view of the dead Member is the last ManifestWork feedback, which goes
@@ -204,22 +204,35 @@ planned switchover to move the primary back.
 
 ## What was measured
 
-All figures are from the Docker rehearsal described under "Verified", with a writer doing 50 inserts a second.
-They are not Kubernetes figures. RTO figures exclude failure detection, which the played controller does at once;
-a real controller adds its Lease timeout.
+All figures are from the real-cluster run described under "Verified", with a writer doing 50 inserts a second.
+RTO figures exclude failure detection, which the played controller does at once; a real controller adds its Lease timeout.
 
-@@RESULTS@@
+- Power off `dc-a` (primary `pg-0` and `pg-1`): `pg-2` writable 1.7 s after the kill and the first acknowledged write
+  on it 2.7 s after (the steps are the played controller's, so this is a floor, not a controller RTO).
+- Loss: the writer had been told 974 inserts were committed; 0 were absent on the new primary. RPO 0 **in this run**:
+  the replay lag on `pg-2` was 0 bytes before the kill (the stream on this link is never behind). Not forced: a run
+  with a non-zero tail.
+- Return of `dc-a` with a stale marker: `pg-0` became a standby of `pg-2` 88.6 s after the node was started. The
+  rewind **failed** (`could not translate host name "pg-2..." to address`: the played DNS had not yet published the
+  new primary's name) and the script fell back to a full `pg_basebackup`, which worked. `pg-1` stayed at 974 rows
+  until the agent repointed it to `pg-2`, then caught up (6791 rows 20 s later).
+- Failback by planned switchover (fast stop of `pg-2`, promote `pg-0`): writes refused for 0.8 s. The writer in `dc-b`
+  had been told 6063 inserts were committed; 0 were absent on `pg-0`.
+- Final: all four pods hold 10043 rows with the same md5 of the ids.
 Not forced in this run: a non-zero unplanned loss. On a local Docker network the stream is never behind, so the
 tail was empty. The size of the tail is the replication lag at the moment of the failure; bound it with
 `wal_keep_size` and monitoring, not with this number.
 
 ## Limits
 
-- **The marker is not a fence for a partition.** The rehearsal reproduced it: a returning primary whose marker is
-  stale and which cannot see the new primary starts writable and accepted 100 divergent writes. `pg_rewind`
-  discarded them afterwards, but they were acknowledged. The real fence is a Lease expiry check by the failover
-  controller's agent on the Member (the agent stops a primary whose DC Lease it cannot renew). That agent was not
-  run here.
+- **The marker is not a fence for a partition.** By reading `pg-entry.sh`: a returning primary whose marker is
+  stale and which cannot see the new primary starts writable. This was **not** tested on Kubernetes. (An earlier
+  Docker rehearsal on another host showed 100 acknowledged divergent writes, which are not figures of this work.)
+  The real fence is a Lease expiry check by the failover controller's agent on the Member. That agent was not run.
+- The standbys do not follow a promotion by themselves; something must repoint them. The run needed it for `pg-1`
+  and `pg-3`.
+- A returning primary's rewind needs the new primary's name to resolve. When it did not, the fallback was a full
+  clone (88.6 s here, proportional to the database size otherwise).
 - Two clusters and two votes cannot fail over automatically. The third vote (Arbiter `dc-w`: one etcd member, no
   pod) is what lets `dc-b` act when `dc-a` is silent; without it the controller cannot tell a dead DC from a
   cut link and must wait for a human. Nothing in PetSet or PlacementPolicy supplies the vote.
@@ -236,4 +249,17 @@ tail was empty. The size of the tail is the replication lag at the moment of the
 
 ## Verified, and not verified
 
-@@VERIFIED@@
+Every number below is from a run on three real kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`) with real OCM,
+the petset controller and webhooks built from this branch, and the design's own manifests, on 2026-12-30. Script:
+`hack/dcdr/k8s/01-postgresql.sh`; test bed: `hack/dcdr/setup.sh`. "Power off a Member" means `docker kill` of its node container.
+
+**Real:** kind, OCM (`clusteradm`, ManifestWork delivery), PetSet controller and webhooks, PlacementPolicy, the images
+and pod scripts in the manifests, the loss of a whole Member cluster, its return from its own disks.
+
+**Played** (a production site has real components; none is PetSet's job): the promotion, the repointing of standbys, the marker writes and the writer's re-pointing (all by the script); the cross-cluster pod network (static routes
+between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
+the failover controller's Lease, which was never run (its decisions are the script's steps).
+
+**Not verified:** a non-zero unplanned loss; a network partition (the old primary alive but cut off; see Limits);
+intra-DC failover (`pg-1` taking over from `pg-0`); `wal_keep_size` exhaustion; TLS; the failover controller itself;
+the real PostgreSQL operator.

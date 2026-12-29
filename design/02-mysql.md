@@ -193,28 +193,64 @@ not become a replica of `gr-b`; clone every member from `gr-b` (CLONE), regroup,
 
 ## What was measured
 
-Docker rehearsal, writer at 50 inserts a second. Not Kubernetes figures; RTO excludes failure detection.
+Real-cluster run (see "Verified"), writer at 50 inserts a second. RTO excludes failure detection.
 
-@@RESULTS@@
+- Power off `dc-a`: `gr-b` writable 7.7 s after the kill, first acknowledged write 8.7 s (played promotion steps: stop the
+  channel, `offline_mode=OFF`, write the marker). One earlier run of the same script measured 67 s for the same steps,
+  because the script's own `kubectl` calls to pods of the dead cluster time out; treat the 7.7 s as the floor.
+- Loss: the writer had been told 959 inserts were committed; 0 absent on `gr-b` (the channel was never behind).
+- A pod kill inside the active DC (the `gr-b` primary `mysql-3`): the group elected `mysql-4` after 29.3 s with no
+  controller involved. Clients must reconnect.
+- Return of `dc-a` with a stale marker: the group rebooted itself from the complete outage, came up with
+  `offline_mode=OFF` and **accepted 100 divergent writes**. Errant transaction on `gr-a` that `gr-b` never had:
+  `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:962` (one `INSERT ... SELECT`). CLONE from `gr-b` discarded them (0 ghost rows
+  after), and `gr-a` then replicated from `gr-b`.
+- Failback by planned switchover: writes refused for 2.2 s; the writer had been told 716 inserts were committed, 0
+  absent on `gr-a`.
+- Final: after the played rejoin below, all six members hold 3393 rows with the same md5.
 ## Limits
 
-- **A stale marker opens the returning DC.** The rehearsal reproduced it: `dc-a` came back with its old marker, so
+- **A stale marker opens the returning DC.** The real run reproduced it: `dc-a` came back with its old marker, so
   `offline_mode` was OFF and it took 100 writes the promoted DC never saw. The CLONE step discarded them, but they
   were acknowledged. A real fence is the Lease expiry check by the failover controller's agent (not run here).
 - A complete outage of a group needs `agent()` (or an operator). MySQL does not reboot a group by itself. A first
-  version of the script let every member bootstrap its own group; the rehearsal caught it, the script now waits for a
+  version of the script let every member bootstrap its own group; an early test caught it, the script now waits for a
   majority and uses one deterministic choice. The choice is only as good as the view each member has; MySQL Shell's
   `rebootClusterFromCompleteOutage` is the production tool for it.
-- The channel with connection failover has three requirements the rehearsal found: the replication user needs
+- The channel with connection failover has three requirements an early Docker rehearsal found and the real runs exercised: the replication user needs
   `SELECT` on `performance_schema` (without it the receiver hangs in "Checking source version" and retrieves
   nothing); the secondaries of the passive group must get the **plain** channel first (the failover flag is refused
   on a secondary); and then the primary sets the flag, which the group propagates. Doing it in any other order
   expels the secondaries from the group.
 - Two clusters and two votes cannot fail over automatically; see the README on the third vote.
 - Pod readiness in PetSet is the last ManifestWork feedback; a lost Member keeps its last "Ready".
-- Memory: `mysqld` with `performance_schema` and Group Replication used 600 to 700 MB each in the rehearsal even with a 64 MB buffer pool.
+- Memory: `mysqld` with `performance_schema` and Group Replication used 600 to 700 MB each in the early Docker rehearsal even with a 64 MB buffer pool.
 - No TLS between groups, lab passwords, `MYSQL_ROOT_HOST=%`. Not a hardening guide.
 
 ## Verified, and not verified
 
-@@VERIFIED@@
+Every number below is from a run on three real kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`) with real OCM,
+the petset controller and webhooks built from this branch, and the design's own manifests, on 2026-12-30. Script:
+`hack/dcdr/k8s/02-mysql.sh`; test bed: `hack/dcdr/setup.sh`. "Power off a Member" means `docker kill` of its node container.
+
+**Real:** kind, OCM (`clusteradm`, ManifestWork delivery), PetSet controller and webhooks, PlacementPolicy, the images
+and pod scripts in the manifests, the loss of a whole Member cluster, its return from its own disks.
+
+**Played** (a production site has real components; none is PetSet's job): the channel definition and promotion (`dr_channel`, `offline_mode` flips), the CLONE remediation, the marker writes, and the rejoin of `mysql-3` (by the script); the cross-cluster pod network (static routes
+between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
+the failover controller's Lease, which was never run (its decisions are the script's steps).
+
+**Two defects the real runs found, both fixed in the manifests or the script:**
+
+1. The first planned switchover took 67 s and lost 15 acknowledged writes on the target. `offline_mode=ON` on the
+   source also disconnects the replication channel that is draining it, unless the replication user has
+   `CONNECTION_ADMIN`. The support manifest now grants it; the rerun shows 2.2 s and 0 absent.
+2. After the failback, `mysql-3` (a secondary of `gr-b`) was expelled from its group and stayed `ERROR`: redefining the
+   cross-DC channel on the group wrote its source configuration on a member that already had a different one
+   ("Error writing source configuration"). It does not rejoin by itself, because the group carries the failover channel
+   `dr` and the member has none ("please create the channel and rejoin the server to the group"). The played agent
+   creates the plain channel on it and runs `START GROUP_REPLICATION`; then it was ONLINE with the same data. The
+   design's `agent()` does not do this yet: a real operator must.
+
+**Not verified:** a non-zero unplanned loss (the channel was never behind); a partition; the Lease fence; MySQL Shell /
+the MySQL operator; TLS; behavior with data sets larger than a few thousand rows.

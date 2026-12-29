@@ -12,7 +12,8 @@ chosen to cover the four ways a database copies data between sites:
 | 4 | MongoDB 8.0 | one replica set, quorum (majority) across three locations | [04-mongodb.md](04-mongodb.md) |
 | 5 | Cassandra 5.0 | leaderless, per-request consistency, two data centers in one ring | [05-cassandra.md](05-cassandra.md) |
 
-No substitution was needed: all five were run end to end on real clusters (see "How this was tested").
+No substitution was needed: all five were run end to end on real clusters (see "How this was tested"). Each run
+found at least one defect in the first draft of its design or test, and fixed it; the documents say which.
 
 The application tier that talks to these databases is a CattleSet, designed in `kubeops.dev/cattleset` under
 `design/`. The two layers fit together by a dependency: the CattleSet's FailoverGroup `dependsOn` the database's
@@ -65,7 +66,27 @@ tests the third location was the hub cluster registered as Member `dc-w`, and th
 
 ## Comparison
 
-@@COMPARISON@@
+| | PostgreSQL | MySQL | Kafka | MongoDB | Cassandra |
+|---|---|---|---|---|---|
+| Replication across DCs | async physical stream | async channel between two groups | async mirror between two clusters | one quorum set, `w:majority` | leaderless, per-request CL |
+| Who decides the writer | operator or agent | group inside a DC, agent across | nobody (both clusters writable), clients choose | MongoDB (election) | nobody |
+| Unplanned loss of a DC: first write after | 2.7 s | 8.7 s | 2.4 s | 6.1 s | 2.3 s |
+| Acknowledged writes lost (this run) | 0 (tail empty, not forced) | 0 (tail empty, not forced) | 0 (tail empty, not forced) | 0 for `w:majority` and `w:1` (not forced) | 0 for `LOCAL_QUORUM` and `EACH_QUORUM` |
+| Loss possible in principle | the un-replicated tail | the un-replicated tail | the un-mirrored tail | `w:1` tail only | `LOCAL_QUORUM` window; none at `EACH_QUORUM` |
+| Duplicates seen by consumers | none | none | 55 re-read by a consumer group | none | none |
+| Return of the lost DC | rewind or re-clone, repoint standbys (88.6 s) | complete-outage reboot, CLONE if errant (ghost writes found) | idle mirror, rebuild with `backfill` | automatic, priority takeover (27.1 s) | automatic, hints plus repair (ring 63.8 s) |
+| Planned switchover outage | 0.8 s | 2.2 s | 72.7 s (marker propagation dominates) | 7.3 s | none |
+| Third vote needed for | the failover controller | the failover controller | the failover controller | the database itself (data-bearing witness) | not the database |
+| Agent or operator work needed | most (promote, repoint, rewind, fence) | most (channel, rejoin, clone, fence) | some (rebuild, offsets topic) | little (initiate, priority) | little (join order) |
+| Defect found by the real run | Arbiter rejected by the CRD; standbys not repointed | `CONNECTION_ADMIN`; expelled member on channel redefinition | MM2 offset reset both ways | witness freeze method (test only) | none in the design |
+
+All times are from one run each on a local kind host: they show the shape, not a distribution. RPO figures are 0 only
+because no replica was ever behind on this link; none of the designs was shown to lose data here, and none was
+shown not to.
+
+Choosing: if you need no promotion step and can model your data for it, Cassandra or MongoDB; if you need
+a relational single writer, PostgreSQL or MySQL, and budget for the operator that does the promotion, the
+repointing and the fence; Kafka when the log is the product and consumers are idempotent.
 
 ## How this was tested
 
@@ -81,7 +102,8 @@ cross-cluster pod network and DNS (static routes between the kind node container
 provide either.
 
 `hack/dcdr/rehearse/` holds an earlier rehearsal of the same pod scripts under plain Docker, written on a host
-where three kind clusters would not start. It is **not** the test; its numbers are not used here.
+where three kind clusters would not start. It is **not** the test and its numbers are not used here. To repeat the
+real runs: `hack/dcdr/setup.sh`, then `hack/dcdr/k8s/run-all.sh` (about two hours, memory for three kind clusters).
 
 The manifests are checked by `TestDesignManifests` and `TestDesignDocsEmbedTheManifests`
 (`pkg/webhooks/apps/v1/design_manifests_test.go`): strict decoding, the PetSet through the real webhook defaulting and
@@ -89,6 +111,8 @@ validation, every mounted ConfigMap and Secret present, `Parallel`, and the docu
 
 ## What these designs need from PetSet that upstream does not have
 
+- `distributionRules[].replicaIndices` optional in the CRD (this branch): an Arbiter holds no pod, and the schema
+  rejected every TwoDC policy before this fix.
 - A PlacementPolicy with `failoverPolicy` and `clusterSpreadConstraint` (already on master).
 - `failoverPolicy.initialActiveDC` (open PR 69) and an optional `clusterSpreadConstraint.slice` and
   `FailoverGroupMember.handoffTo` (open PR 66). The branch for this work carries both.

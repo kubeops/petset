@@ -103,6 +103,16 @@ pk() {
     cid=$(docker exec "$node" crictl ps -q --label io.kubernetes.pod.name="$pod" --label io.kubernetes.pod.namespace=$NS | head -1)
     [[ -n $cid ]] && docker exec "$node" crictl stop --timeout 0 "$cid" >/dev/null
 }
+# psig <pod> <STOP|CONT>: signal the main process of the pod from its node (PID 1 ignores signals
+# sent from inside its own namespace). STOP freezes the process: the location goes silent, nothing is killed.
+psig() {
+    local pod=$1 ctx node cid pid
+    ctx=$(pctx "$pod")
+    node=petset-${ctx#kind-petset-}-control-plane
+    cid=$(docker exec "$node" crictl ps -q --label io.kubernetes.pod.name="$pod" --label io.kubernetes.pod.namespace=$NS | head -1)
+    pid=$(docker exec "$node" crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
+    docker exec "$node" kill -"$2" "$pid"
+}
 plogs() { kubectl --context "$(pctx "$1")" -n $NS logs "$1" "${@:2}" 2>&1; }
 # stream <name> <pod> <cmd...>: run a command in a pod in the background, its stdout to $OUT/<name>.out
 # (a writer prints one line per acknowledged write, so the file is what the client was told)

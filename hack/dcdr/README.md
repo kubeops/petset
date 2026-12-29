@@ -22,16 +22,20 @@ hack/dcdr/rehearse/01-postgresql.sh      # ... 05-cassandra.sh
 Run one at a time (the scripts take no lock themselves; wrap them in `flock /tmp/heavy-job.lock`).
 Output of the last runs: the "What was measured" section of each document.
 
-## Kubernetes test bed (`setup.sh`, `deploy-petset.sh`, `slice-dns.sh`): NOT RUN TO COMPLETION
+## Kubernetes test bed (`setup.sh`, `k8s/`): the real test
 
-Three kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`), real OCM from `clusteradm`, the
-petset controller built from this tree with its real webhooks, and two played stand-ins (static routes
-between the node containers, one dnsmasq container for `*.svc.slice.local`).
+Three kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`), real OCM from `clusteradm`, the petset controller
+and webhooks built from this tree, and two played stand-ins (static routes between the node containers, one
+dnsmasq container for `*.svc.slice.local`). `setup.sh` builds it (needs `fs.inotify.max_user_instances` of 512 or
+more and room for three kind nodes plus the database pods; the hub cluster doubles as Member `dc-w`, the third location).
 
-On the machine this work was done on, `kind create cluster` failed at the first node: the kubelet logs
-`error creating fsnotify watcher: too many open files`. `fs.inotify.max_user_instances` is 128 and
-another tenant's kind cluster holds all but 3 of root's instances (the check is `rehearse/` free of any
-setup; see the report). Raising the limit needs root, which this work was not allowed to use.
-Everything after `kind create cluster` in `setup.sh` is therefore **untested**. If you have a host
-with `sysctl fs.inotify.max_user_instances=1024` (or more), `setup.sh` is the place to start; expect to
-fix it.
+```
+hack/dcdr/setup.sh                        # create; "setup.sh delete" removes it
+hack/dcdr/k8s/01-postgresql.sh            # ... 05-cassandra.sh, one at a time, under flock /tmp/heavy-job.lock
+hack/dcdr/k8s/run-all.sh [name ...]       # all five in sequence, logs in $HOME/petset-dcdr-state/NAME-final.log
+```
+
+Each script deploys the design's manifests, writes data with a client that records what it was told was
+committed, powers off a whole Member (`docker kill` of its node container), recovers, fails back, and compares
+acknowledged writes with what survived. `KEEP=1` keeps the deployment for inspection. The logs of the runs behind
+the documents are in `results/`. `klib.sh` says which parts are played.

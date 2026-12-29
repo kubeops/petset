@@ -338,6 +338,11 @@ func TestDesignDocsEmbedTheManifests(t *testing.T) {
 		if strings.Contains(string(doc), "\u2014") {
 			t.Errorf("design/%s.md contains an em-dash", name)
 		}
+		for _, ph := range []string{"@@RESULTS@@", "@@VERIFIED@@", "@@COMPARISON@@", "@@EMBED"} {
+			if strings.Contains(string(doc), ph) {
+				t.Errorf("design/%s.md still contains the placeholder %s: fill in the measured results", name, ph)
+			}
+		}
 	}
 	_ = fmt.Sprint
 }

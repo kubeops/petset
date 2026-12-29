@@ -251,8 +251,8 @@ mirror direction must never be reversed while the other direction is live (a loo
 ## Planned switchover
 
 Stop producers on the active cluster, wait until the end offsets of the two clusters match (mirror lag 0), then flip
-the markers. MM2 keeps its source offsets in an internal topic on the target; the reverse direction's stale copy has
-to be deleted first, or the new mirror resumes from an old position. Zero records are lost because nothing is
+the markers. MM2 keeps its source offsets in an internal topic on the target; the reverse direction's stale copy (`mm2-offsets.dca.internal` on B when returning to `dc-a`) has
+to be deleted first, or the new mirror resumes from an old position and copies the tail again. Zero records are lost because nothing is
 produced between the drain and the flip.
 
 ## Failback
@@ -260,7 +260,7 @@ produced between the drain and the flip.
 A returning cluster holds records the survivors never received (the stranded tail) and topics that diverged
 afterwards. Do not mirror into it. `mm2-0` stays idle while its marker says its DC is active, which is what a stale
 marker says. Decide what to do with the tail (extract it, or accept the loss), delete the stale topics, then flip the
-marker of the returning DC to the new active one: `mm2-0` mirrors the active cluster back into it. When it has
+marker of the returning DC to the new active one, with the `backfill` key set (an empty cluster must be copied from the beginning): `mm2-0` mirrors the active cluster back into it. Remove `backfill` when the copy is done, so a later restart resumes instead of replaying. When it has
 caught up, do a planned switchover to move the active role home.
 
 ## What was measured
@@ -270,7 +270,18 @@ with `acks=all`. RTO excludes failure detection, which the played controller doe
 its Lease timeout. The marker reaches a pod through a ManifestWork and the kubelet's ConfigMap sync, which is part of
 the failback figure.
 
-@@RESULTS@@
+- Power off `dc-a` (three brokers and `mm2-0`): the first acknowledged write on cluster B, after the played client
+  re-point, 2.4 s after the kill. There is no promotion step.
+- Loss: producer `p1` (`acks=all`, 50 a second) had 1599 acknowledged records on A; 0 absent on B. Not forced: a
+  non-zero un-mirrored tail (the mirror was never behind on this link).
+- Consumer group `g1` resumed on B from the offsets MM2 had synced: it re-read **55 records** it had already consumed
+  (at-least-once) and missed none.
+- Return of `dc-a`: its brokers came back with their data; `mm2-0` stayed idle (stale marker). A holds 0 records B lacks.
+- Rebuild of A as a mirror of B (delete the stale topic, marker with `backfill`): A and B both 3099 records, identical.
+- Failback by planned switchover: producers stopped, end offsets equal (3099/3099), markers flipped; first
+  acknowledged write on A 72.7 s later, of which about 70 s is the fixed wait for the markers to reach the pods and for
+  `mm2-1` to restart. The mirror A to B had then caught up 66.7 s after the first write on A (3000 new records).
+- Final: A 6099 records, B 6099, 0 duplicates on either side, 0 on one side but not the other.
 
 ## Limits
 
@@ -288,4 +299,25 @@ the failback figure.
 
 ## Verified, and not verified
 
-@@VERIFIED@@
+Every number below is from a run on three real kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`) with real OCM,
+the petset controller and webhooks built from this branch, and the design's own manifests, on 2026-12-30. Script:
+`hack/dcdr/k8s/03-kafka.sh`; test bed: `hack/dcdr/setup.sh`. "Power off a Member" means `docker kill` of its node container.
+
+**Real:** kind, OCM (`clusteradm`, ManifestWork delivery), PetSet controller and webhooks, PlacementPolicy, the images
+and pod scripts in the manifests, the loss of a whole Member cluster, its return from its own disks.
+
+**Played** (a production site has real components; none is PetSet's job): the client re-pointing and the marker writes (by the script); producers, consumers and topic tools ran inside a broker pod; the cross-cluster pod network (static routes
+between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
+the failover controller's Lease, which was never run (its decisions are the script's steps).
+
+**Two defects the real runs found, both fixed in the manifests:**
+
+1. With `consumer.auto.offset.reset = latest` a rebuilt (empty) cluster stayed empty: the source held 3111 records and
+   0 were copied. The marker ConfigMap now carries an optional `backfill` key, read at each mirror launch, that
+   selects `earliest` for the one-off rebuild.
+2. With `earliest` as the default, the planned switchover replayed the whole topic into the other cluster (1500
+   duplicates). The planned switchover must delete the stale offsets topic of the **reverse** flow
+   (`mm2-offsets.dca.internal` on B), not `mm2-offsets.dcb.internal` as first written, and the default is `latest`.
+
+**Not verified:** a non-zero un-mirrored tail; consumers with transactions; a partition; MM2 at larger volumes; more than
+one topic; ACLs and TLS; Strimzi or the Kafka operator.

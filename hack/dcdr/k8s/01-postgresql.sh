@@ -104,9 +104,15 @@ until_ok 300 isstandby pg-0 || {
 }
 T4=$(now)
 result "pg-0 (old primary) back as a standby of $(pq pg-0 'select sender_host from pg_stat_wal_receiver'): $(elapsed $T3 $T4) s after the node was started (pg_rewind in the entrypoint)"
-say "pg-0 log: $(plogs pg-0 | grep 'pg-entry' | tail -3 | tr '\n' '|')"
+say "pg-0 entrypoint log: $(plogs pg-0 | grep 'pg-entry' | tail -n 4 | tr '\n' '|')"
+say "pg-0 postgres log about the rewind: $(plogs pg-0 | grep -iE 'rewind|timeline|diverg' | tail -n 4 | cut -c1-200 | tr '\n' '|')"
 until_ok 300 isstandby pg-1
-say "pg-1 follows: $(pq pg-1 'select sender_host from pg_stat_wal_receiver')"
+say "pg-1 right after the return: $(DB=app pq pg-1 'select count(*) from t') rows, upstream '$(pq pg-1 'select sender_host from pg_stat_wal_receiver')'"
+log "PLAYED agent: repoint pg-1 (a standby of the old primary) to the new primary"
+pq pg-1 "alter system set primary_conninfo='host=pg-2.pg-pods.demo.svc.slice.local user=repl password=$PW'" >/dev/null
+pq pg-1 'select pg_reload_conf()' >/dev/null
+sleep 20
+say "pg-1 after the repoint: $(DB=app pq pg-1 'select count(*) from t') rows, upstream '$(pq pg-1 'select sender_host from pg_stat_wal_receiver')'"
 
 log "FAILBACK: planned switchover back to dc-a"
 sleep 5
@@ -127,7 +133,8 @@ sleep 70
 result "planned switchover: w2 was told $(acked w2 | wc -l) ids were committed, $(missing w2 pg-0) absent on the new primary (expected 0)"
 
 log "final consistency across all four pods"
-sleep 5
+stopstream w3
+sleep 40
 for p in pg-0 pg-1 pg-2 pg-3; do say "$p: $(fingerprint $p)  recovery=$(pq $p 'select pg_is_in_recovery()')"; done
 F0=$(fingerprint pg-0)
 ok=1

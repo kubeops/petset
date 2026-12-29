@@ -196,7 +196,18 @@ it has caught up (priority takeover). No operator action.
 All figures are from the real three-cluster kind runs described under "Verified", two writers at 50 inserts a
 second: one `w:majority`, one `w:1`.
 
-@@RESULTS@@
+- Power off `dc-a` (two data members): a new primary (`mongo-2`) 5.2 s after the kill; first acknowledged
+  `w:majority` write 6.1 s after. Nothing was done by a controller or a script.
+- Loss: the `w:majority` writer had been told 1604 ids were committed, 0 absent on the new primary; the `w:1` writer
+  had been told 1715, 0 absent. Not forced: a non-zero `w:1` tail (the replication was never behind), so the
+  rollback path (a `rollback` directory) was **not exercised**: 0 files.
+- The third vote: with `dc-a` still down, the witness `mongo-4` frozen (SIGSTOP of the process from the node) left 2 of 5
+  voters: no primary at all, and the `w:majority` writer was acknowledged 0 writes in 10 s. Unfrozen, a primary
+  returned within the wait.
+- Return of `dc-a`: it was primary again 27.1 s after the node was started (priority takeover, no operator).
+- Planned switchover by priority change to `dc-b`: new primary `mongo-3` after 7.3 s; the change back made `mongo-0` primary
+  again. The `w:majority` writer had been told 1528 ids were committed, 0 absent, no client-side failures.
+- Final: all five members hold 10308 documents with the same md5.
 
 ## Limits
 
@@ -212,4 +223,23 @@ second: one `w:majority`, one `w:1`.
 
 ## Verified, and not verified
 
-@@VERIFIED@@
+Every number below is from a run on three real kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`) with real OCM,
+the petset controller and webhooks built from this branch, and the design's own manifests, on 2026-12-30. Script:
+`hack/dcdr/k8s/04-mongodb.sh`; test bed: `hack/dcdr/setup.sh`. "Power off a Member" means `docker kill` of its node container.
+
+**Real:** kind, OCM (`clusteradm`, ManifestWork delivery), PetSet controller and webhooks, PlacementPolicy, the images
+and pod scripts in the manifests, the loss of a whole Member cluster, its return from its own disks.
+
+**Played** (a production site has real components; none is PetSet's job): the planned-switchover priority change and the freezing of the witness (by the script); the cross-cluster pod network (static routes
+between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
+the failover controller's Lease, which was never run (its decisions are the script's steps).
+
+The witness `mongo-4` runs on the hub cluster registered as Member `dc-w`, so the "third location" in this test shares a
+Kubernetes cluster with the hub. A production third location should be a separate failure domain.
+
+A first attempt to freeze the witness did nothing (a signal sent from inside the pod to PID 1 is ignored); the
+numbers above come from the corrected node-level freeze, and the earlier run, which showed a primary during the
+"freeze", was discarded.
+
+**Not verified:** a non-zero `w:1` loss and the rollback files; a partition; sharding; TLS; the MongoDB operator;
+behavior when only the witness is lost.

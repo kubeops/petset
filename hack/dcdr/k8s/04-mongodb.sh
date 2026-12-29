@@ -109,8 +109,7 @@ sleep 15
 result "unplanned loss: wm (w:majority) was told $(acked wm | wc -l) ids were committed, $(missing wm $np) absent on the new primary; w1 (w:1) was told $(acked w1 | wc -l), $(missing w1 $np) absent on the new primary"
 
 log "the third vote: freeze the witness mongod too (SIGSTOP), leaving 2 of 5 voters"
-WITNESS_SIG() { px mongo-4 bash -c 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = mongod ] && kill -'"$1"' ${d#/proc/}; done; true'; }
-WITNESS_SIG STOP
+psig mongo-4 STOP
 sleep 25
 say "primary now: '$(anyprimary mongo-2 mongo-3)' (empty means none); members seen by mongo-2: $(states mongo-2 | cut -c1-200)"
 N0=$(acked wm | wc -l)
@@ -118,7 +117,7 @@ sleep 10
 N1=$(acked wm | wc -l)
 PNOW=$(anyprimary mongo-2 mongo-3)
 result "witness frozen with dc-a already down (2 of 5 voters): primary '${PNOW:-none}', mongo-4 seen as: $(states mongo-2 | grep -o 'mongo-4=[^ ]*'); the w:majority writer was acknowledged $((N1 - N0)) writes in 10 s (a primary and acknowledgments mean the freeze did not isolate the witness; none means the third vote is what keeps either DC alive)"
-WITNESS_SIG CONT
+psig mongo-4 CONT
 until_ok 120 bash -c "[ -n \"\$(kubectl --context $(pctx mongo-2) -n $NS exec mongo-2 -- mongosh --quiet -u root -p $PW --authenticationDatabase admin --eval 'db.hello().primary' 2>/dev/null | tail -1)\" ]"
 sleep 15
 

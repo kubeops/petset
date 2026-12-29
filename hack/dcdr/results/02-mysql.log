@@ -1,0 +1,62 @@
+
+=== [02:28:53] deploy: 6 pods, two groups of three (design/manifests/02-mysql)
+  gr-a online=3 primary=mysql-0; gr-b online=3 primary=mysql-3
+
+=== [02:29:25] PLAYED: cross-DC channel 'dr' on gr-b -> gr-a (async, GTID auto-position, connection failover)
+  gr-b primary mysql-3 replica status: ON
+
+=== [02:29:35] steady state: writer w1 (50/s) into gr-a primary mysql-0
+  gr-a rows 944; gr-b primary rows 957
+
+=== [02:29:56] UNPLANNED: power off the whole dc-a cluster
+  w1 was told 959 inserts were committed
+
+=== [02:29:57] PLAYED failover controller: dc-a lost; promote gr-b
+  RESULT: kill to gr-b writable: 7.7 s; kill to first acknowledged write: 8.7 s (excludes failure DETECTION: the played controller acts at once)
+  RESULT: unplanned loss: w1 was told 959 ids were committed, 0 absent on gr-b
+
+=== [02:30:15] intra-DC failure in the active DC: kill the gr-b primary mysql-3, a member takes over
+  RESULT: gr-b lost its primary mysql-3: the group elected mysql-4 after 29.3 s (inside the DC, no controller involved; clients must reconnect)
+  mysql-3 state after the container restart: ONLINE
+
+=== [02:30:55] DC-A RETURNS (its marker is stale: it starts open)
+  gr-a after a complete outage: online=3 primary=mysql-0 offline_mode=0
+  RESULT: UNSAFE case: the returning old DC accepted 100 divergent writes because its marker was stale (offline_mode was OFF)
+  RESULT: errant transactions on gr-a (not on gr-b): aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:962
+
+=== [02:31:54] remediation: fence gr-a, re-clone every gr-a member from gr-b (CLONE), regroup, subscribe it to gr-b
+  mysql-0: ERROR 3707 (HY000) at line 1: Restart server failed (mysqld is not managed by supervisor process).
+command terminated with exit code 1  (the restart error is expected: no supervisor; the container restart below completes the clone)
+  mysql-1: ERROR 3707 (HY000) at line 1: Restart server failed (mysqld is not managed by supervisor process).
+command terminated with exit code 1  (the restart error is expected: no supervisor; the container restart below completes the clone)
+  mysql-2: ERROR 3707 (HY000) at line 1: Restart server failed (mysqld is not managed by supervisor process).
+command terminated with exit code 1  (the restart error is expected: no supervisor; the container restart below completes the clone)
+  gr-a regrouped: online=3 primary=mysql-0
+  RESULT: after clone: gr-a holds 0 ghost rows (divergent writes discarded) and replicates from gr-b: ON
+
+=== [02:33:11] FAILBACK: planned switchover back to dc-a
+  RESULT: planned switchover dc-b to dc-a: write outage 2.2 s (writes refused from the offline_mode flip until gr-a is open)
+  RESULT: planned switchover: w3 was told 716 ids were committed, 0 absent on gr-a (expected 0)
+
+=== [02:33:46] final consistency across all six pods
+  RESULT: FINDING: mysql-3 is ERROR after the failback; its log: 2026-12-29T20:30:44.333980Z 64 [System] [MY-010597] [Repl] 'CHANGE REPLICATION SOURCE TO FOR CHANNEL 'group_replication_recovery' executed'. Previous state source_host='mysql-5.mysql-pods.demo.svc.slice.local', source_port= 3306, source_log|2026-12-29T20:33:29.743326Z 121 [System] [MY-010597] [Repl] 'CHANGE REPLICATION SOURCE TO FOR CHANNEL 'dr' executed'. Previous state source_host='', source_port= 3306, source_log_file='', source_log_pos= 4, source_bind=''. New state source_|2026-12-29T20:33:30.611404Z 19 [ERROR] [MY-010728] [Repl] Error writing source configuration.|2026-12-29T20:33:30.611431Z 19 [ERROR] [MY-013487] [Repl] Plugin group_replication reported: 'A message sent through the Group Replication message deliver service was not delivered successfully. The server will now leave the group. Try to a|2026-12-29T20:33:30.611490Z 19 [ERROR] [MY-011712] [Repl] Plugin group_replication reported: 'The server was automatically set into read only mode after an error was detected.'|2026-12-29T20:33:30.611576Z 19 [ERROR] [MY-013486] [Repl] Plugin group_replication reported: 'The server was automatically set into offline mode after an error was detected.'|
+  PLAYED agent: give mysql-3 the plain channel 'dr' the group carries, then rejoin
+  mysql-0: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  mysql-1: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  mysql-2: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  mysql-3: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  mysql-4: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  mysql-5: 3392 d0e31b8419d755c817b2a7a8193108bc  state=ONLINE
+  RESULT: all six members hold identical data (count + md5 of ids): YES
+
+##### SUMMARY (mysql)
+kill to gr-b writable: 7.7 s; kill to first acknowledged write: 8.7 s (excludes failure DETECTION: the played controller acts at once)
+unplanned loss: w1 was told 959 ids were committed, 0 absent on gr-b
+gr-b lost its primary mysql-3: the group elected mysql-4 after 29.3 s (inside the DC, no controller involved; clients must reconnect)
+UNSAFE case: the returning old DC accepted 100 divergent writes because its marker was stale (offline_mode was OFF)
+errant transactions on gr-a (not on gr-b): aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:962
+after clone: gr-a holds 0 ghost rows (divergent writes discarded) and replicates from gr-b: ON
+planned switchover dc-b to dc-a: write outage 2.2 s (writes refused from the offline_mode flip until gr-a is open)
+planned switchover: w3 was told 716 ids were committed, 0 absent on gr-a (expected 0)
+FINDING: mysql-3 is ERROR after the failback; its log: 2026-12-29T20:30:44.333980Z 64 [System] [MY-010597] [Repl] 'CHANGE REPLICATION SOURCE TO FOR CHANNEL 'group_replication_recovery' executed'. Previous state source_host='mysql-5.mysql-pods.demo.svc.slice.local', source_port= 3306, source_log|2026-12-29T20:33:29.743326Z 121 [System] [MY-010597] [Repl] 'CHANGE REPLICATION SOURCE TO FOR CHANNEL 'dr' executed'. Previous state source_host='', source_port= 3306, source_log_file='', source_log_pos= 4, source_bind=''. New state source_|2026-12-29T20:33:30.611404Z 19 [ERROR] [MY-010728] [Repl] Error writing source configuration.|2026-12-29T20:33:30.611431Z 19 [ERROR] [MY-013487] [Repl] Plugin group_replication reported: 'A message sent through the Group Replication message deliver service was not delivered successfully. The server will now leave the group. Try to a|2026-12-29T20:33:30.611490Z 19 [ERROR] [MY-011712] [Repl] Plugin group_replication reported: 'The server was automatically set into read only mode after an error was detected.'|2026-12-29T20:33:30.611576Z 19 [ERROR] [MY-013486] [Repl] Plugin group_replication reported: 'The server was automatically set into offline mode after an error was detected.'|
+all six members hold identical data (count + md5 of ids): YES

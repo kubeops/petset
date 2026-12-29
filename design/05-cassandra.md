@@ -181,7 +181,18 @@ default) needs a rebuild or deleted data can come back.
 All figures are from the real two-cluster kind runs described under "Verified": a `LOCAL_QUORUM` writer and an
 `EACH_QUORUM` writer in `dca` at 50 inserts a second.
 
-@@RESULTS@@
+- Power off `dc-a` (three nodes): the first acknowledged `LOCAL_QUORUM` write in `dcb` (a client started in `dcb` at
+  once) 2.3 s after the kill. No promotion, no election, no controller.
+- Loss: the `LOCAL_QUORUM` writer had been told 1097 ids were committed and the `EACH_QUORUM` writer 1081; 0 of either
+  were missing in `dcb`.
+- `EACH_QUORUM` while a DC is down: a writer started in `dcb` had 301 of 301 attempts fail, 0 acknowledged. This is the
+  price of zero loss.
+- Return of `dc-a`: the ring was whole (6 of 6 `UN`) 63.8 s after the node was started. `dca` then converged by hints: a
+  writer in `dcb` had 4119 ids that `dca` lacked 15 s after, about 40 after 30 s (the writer was still running),
+  and after `nodetool repair` every acknowledged id (12362) was present at `ALL` (12377 found, 0 acknowledged but missing).
+- Failback: nothing moves. Clients went back to `dca`; 14 of 1175 acknowledged writes were not yet visible in `dcb` 25 s
+  later (the lag window, while the writer was still running), and at `ALL` after the writer stopped: 14492 ids, 0
+  acknowledged but missing.
 
 ## Limits
 
@@ -196,4 +207,20 @@ All figures are from the real two-cluster kind runs described under "Verified": 
 
 ## Verified, and not verified
 
-@@VERIFIED@@
+Every number below is from a run on three real kind clusters (`petset-hub`, `petset-dc-a`, `petset-dc-b`) with real OCM,
+the petset controller and webhooks built from this branch, and the design's own manifests, on 2026-12-30. Script:
+`hack/dcdr/k8s/05-cassandra.sh`; test bed: `hack/dcdr/setup.sh`. "Power off a Member" means `docker kill` of its node container.
+
+**Real:** kind, OCM (`clusteradm`, ManifestWork delivery), PetSet controller and webhooks, PlacementPolicy, the images
+and pod scripts in the manifests, the loss of a whole Member cluster, its return from its own disks.
+
+**Played** (a production site has real components; none is PetSet's job): only the clients' choice of data center (the script starts the writer where it should run); there is no controller step; the cross-cluster pod network (static routes
+between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
+the failover controller's Lease, which was never run (its decisions are the script's steps).
+
+The first start needs the nodes to join one at a time; the pod script enforces it and the ring formed (6 of 6 `UN`)
+with no intervention. Cassandra memory was tuned down for the test (`MAX_HEAP_SIZE=512M`).
+
+**Not verified:** nodes down longer than `max_hint_window` or `gc_grace_seconds`; replacing a dead node; a partition
+(split ring with both DCs writing the same keys, last write wins); `LOCAL_SERIAL` and lightweight transactions; TLS and
+authentication; the Cassandra operator.

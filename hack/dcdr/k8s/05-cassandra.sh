@@ -134,6 +134,8 @@ sleep 25
 ids cassandra-3 LOCAL_QUORUM "$OUT/B.ids"
 result "planned switchover (clients back in dca): la was told $(acked la | wc -l), $(comm -23 <(acked la) "$OUT/B.ids" | wc -l) absent in dcb after 25 s (the cross-DC copy is asynchronous to the acknowledgement, so this is the lag window, not loss)"
 sleep 20
+stopstream la
+sleep 5
 ids cassandra-0 ALL "$OUT/ALL.ids"
 result "final at CL ALL: $(wc -l <"$OUT/ALL.ids") ids; acknowledged but missing: $(comm -23 <(sort -u <(acked lq) <(acked eq) <(acked lb) <(acked eqb) <(acked la)) "$OUT/ALL.ids" | wc -l)"
 summary

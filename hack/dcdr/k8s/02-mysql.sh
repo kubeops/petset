@@ -227,7 +227,7 @@ for p in $A $B; do
         result "FINDING: $p is $(state $p) after the failback; its log: $(plogs $p --tail=300 | grep -iE 'error|expel|offline|channel' | tail -n 6 | cut -c1-240 | tr '\n' '|')"
         say "PLAYED agent: give $p the plain channel 'dr' the group carries, then rejoin"
         case $p in mysql-[012]) SRC=mysql-3 ;; *) SRC=mysql-0 ;; esac
-        my $p "stop group_replication; change replication source to source_host='$SRC.$DOM', source_port=3306, source_user='repl', source_password='$PW', source_auto_position=1, get_source_public_key=1 for channel 'dr'; start group_replication" >/dev/null
+        my $p "stop group_replication; reset replica all for channel 'dr'; change replication source to source_user='repl', source_password='$PW' for channel 'group_replication_recovery'; change replication source to source_host='$SRC.$DOM', source_port=3306, source_user='repl', source_password='$PW', source_auto_position=1, get_source_public_key=1 for channel 'dr'; start group_replication" >/dev/null
         until_ok 300 isonline $p
     fi
 done

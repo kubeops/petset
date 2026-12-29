@@ -1,0 +1,43 @@
+
+=== [02:17:21] deploy: 5 pods (2 in dc-a, 2 in dc-b, 1 witness in dc-w) from design/manifests/04-mongodb
+  replica set: mongo-0=PRIMARY mongo-1=SECONDARY mongo-2=SECONDARY mongo-3=SECONDARY mongo-4=SECONDARY
+  primary: mongo-0 (dc-a members have priority 2, so it must be in dc-a)
+
+=== [02:18:35] steady state: writers wm (w:majority) and w1 (w:1), 50/s each
+  rows on primary 1785, on the witness 1829
+
+=== [02:18:56] UNPLANNED: power off the whole dc-a cluster
+  new primary: mongo-2 (mongo-0=(not reachable/healthy) mongo-1=(not reachable/healthy) mongo-2=PRIMARY mongo-3=SECONDARY mongo-4=SECONDARY)
+  RESULT: kill to new primary elected: 5.2 s (electionTimeoutMillis=5000); kill to first acknowledged w:majority write: 6.1 s
+  RESULT: unplanned loss: wm (w:majority) was told 1604 ids were committed, 0 absent on the new primary; w1 (w:1) was told 1715, 0 absent on the new primary
+
+=== [02:19:18] the third vote: freeze the witness mongod too (SIGSTOP), leaving 2 of 5 voters
+  primary now: '' (empty means none); members seen by mongo-2: mongo-0=(not reachable/healthy) mongo-1=(not reachable/healthy) mongo-2=SECONDARY mongo-3=SECONDARY mongo-4=(not reachable/healthy)
+  RESULT: witness frozen with dc-a already down (2 of 5 voters): primary 'none', mongo-4 seen as: mongo-4=(not; the w:majority writer was acknowledged 0 writes in 10 s (a primary and acknowledgments mean the freeze did not isolate the witness; none means the third vote is what keeps either DC alive)
+
+=== [02:20:16] DC-A RETURNS: members rejoin, the un-replicated tail is rolled back, the primary moves back by priority
+  RESULT: dc-a back to primary again after 27.1 s (priority takeover; no operator action)
+  rollback files on mongo-0: 0 entries; log lines mentioning rollback: 7
+  members: mongo-0=PRIMARY mongo-1=SECONDARY mongo-2=SECONDARY mongo-3=SECONDARY mongo-4=SECONDARY
+
+=== [02:21:04] PLANNED switchover to dc-b (raise dc-b priority), then back
+  RESULT: planned switchover (priority change) to dc-b: new primary mongo-3 after 7.3 s
+  failback: primary mongo-0
+  RESULT: planned moves: w3 (w:majority) was told 1528 ids were committed, 0 absent afterwards (expected 0); client-side failures during both moves: 
+
+=== [02:21:41] final consistency across all five members
+  mongo-0: 10308 43e3e015c7c550abbc793b9f6e9b1b2b
+  mongo-1: 10308 43e3e015c7c550abbc793b9f6e9b1b2b
+  mongo-2: 10308 43e3e015c7c550abbc793b9f6e9b1b2b
+  mongo-3: 10308 43e3e015c7c550abbc793b9f6e9b1b2b
+  mongo-4: 10308 43e3e015c7c550abbc793b9f6e9b1b2b
+  RESULT: all five members hold identical data: YES
+
+##### SUMMARY (mongo)
+kill to new primary elected: 5.2 s (electionTimeoutMillis=5000); kill to first acknowledged w:majority write: 6.1 s
+unplanned loss: wm (w:majority) was told 1604 ids were committed, 0 absent on the new primary; w1 (w:1) was told 1715, 0 absent on the new primary
+witness frozen with dc-a already down (2 of 5 voters): primary 'none', mongo-4 seen as: mongo-4=(not; the w:majority writer was acknowledged 0 writes in 10 s (a primary and acknowledgments mean the freeze did not isolate the witness; none means the third vote is what keeps either DC alive)
+dc-a back to primary again after 27.1 s (priority takeover; no operator action)
+planned switchover (priority change) to dc-b: new primary mongo-3 after 7.3 s
+planned moves: w3 (w:majority) was told 1528 ids were committed, 0 absent afterwards (expected 0); client-side failures during both moves: 
+all five members hold identical data: YES
