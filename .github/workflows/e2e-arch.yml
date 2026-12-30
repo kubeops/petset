@@ -127,7 +127,8 @@ jobs:
           path: |
             ${{ runner.temp }}/e2e-arch/
             !${{ runner.temp }}/e2e-arch/*/state/petset
-            !${{ runner.temp }}/e2e-arch/*/state/webhook-cert/tls.key
+            !${{ runner.temp }}/e2e-arch/*/state/webhook-cert
+            !${{ runner.temp }}/e2e-arch/*/state/kubeconfig
           if-no-files-found: ignore
           retention-days: 14
 
