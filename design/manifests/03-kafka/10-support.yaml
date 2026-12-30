@@ -131,6 +131,15 @@ data:
     $SRC.consumer.isolation.level = read_committed
     EOT
     export KAFKA_HEAP_OPTS="-Xms256m -Xmx256m"
+    # Number of brokers a cluster reports. MirrorMaker 2 creates some of its topics ONCE at start (the offset-syncs
+    # topic in the source cluster, the checkpoints and heartbeats topics) with replication.factor 3 and never
+    # retries: launched while a cluster has fewer than three registered brokers (a first boot, a restart of a DC)
+    # a mirror runs for good without them (found by the kafka test: the mirror copied 18 of 1314 records).
+    # A cluster still below three after 40 attempts does not block the launch for ever: a mirror that finds its topics
+    # already there needs no creation.
+    nbrokers() { /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server "$1" 2>/dev/null | grep -c '^kafka-.*id:'; }
+    both_clusters_up() { [ "$(nbrokers "$(boot dc-a)")" -ge 3 ] && [ "$(nbrokers "$(boot dc-b)")" -ge 3 ]; }
+    WAITS=0
     PID=
     stop_mirror() {
       if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo "mm2: $1, stopping mirror"; kill "$PID"; wait "$PID"; fi
@@ -146,7 +155,12 @@ data:
         stop_mirror "the active-DC marker is unreadable or unknown ('$ACTIVE')"
       elif [ "$ACTIVE" = "$MYDC" ]; then
         stop_mirror "$MYDC is active"
-      elif [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+      elif [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        :
+      elif ! both_clusters_up && [ $((WAITS += 1)) -le 40 ]; then
+        [ "$WAITS" = 1 ] && echo "mm2: waiting for three brokers in both clusters before the launch"
+      else
+        WAITS=0
         # decided at each launch, so a backfill key that appears while the pod idles is honored
         RESET=latest; [ -s /etc/kafka-active/backfill ] && RESET=earliest
         sed -i "s/^\\(.*consumer.auto.offset.reset = \\).*/\\1$RESET/" /tmp/mm2.properties

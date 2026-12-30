@@ -47,6 +47,13 @@ trap 'echo "exit" >>"$T/launches"; exit 0' TERM
 while true; do sleep 0.2; done
 EOT
 chmod +x "$T/bin/connect-mirror-maker.sh"
+# a broker listing: three brokers per cluster, unless $T/brokers holds a number
+cat >"$T/bin/kafka-broker-api-versions.sh" <<EOT
+#!/bin/bash
+n=3; [ -s "$T/brokers" ] && n=\$(cat "$T/brokers")
+for i in \$(seq 1 \$n); do echo "kafka-\$i.kafka-pods.demo.svc.slice.local:9092 (id: \$i rack: null) -> ("; done
+EOT
+chmod +x "$T/bin/kafka-broker-api-versions.sh"
 # the script's fixed paths point into the sandbox; the head line sets the pod name
 {
     echo 'HOSTNAME=mm2-1; POD_NAMESPACE=demo'
@@ -100,6 +107,12 @@ expect "marker dc-b (own DC): mirror stopped" 2 0
 # 9. a vanished marker file stops nothing new and starts nothing
 rm -f "$T/active/active-dc"
 expect "marker file gone: still no mirror" 2 0
+# 10. a cluster below three brokers holds the launch back (MM2 creates topics once at start, without retry)
+echo 1 >"$T/brokers"
+printf 'dc-a\n' >"$T/active/active-dc"
+expect "one broker per cluster: the launch waits" 2 0
+echo 3 >"$T/brokers"
+expect "three brokers: the mirror launches" 3 1
 if ((fails > 0)); then
     echo "mm2-entry-selftest: $fails failed" >&2
     exit 1
