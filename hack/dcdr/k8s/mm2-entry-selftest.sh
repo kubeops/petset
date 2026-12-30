@@ -60,7 +60,10 @@ chmod +x "$T/bin/kafka-broker-api-versions.sh"
     sed -e "s|/etc/kafka-dcdr|$T/dcdr|g" -e "s|/etc/kafka-active|$T/active|g" -e "s|/opt/kafka/bin|$T/bin|g" -e "s|/tmp/mm2.properties|$T/mm2.properties|g" "$T/entry.sh"
 } >"$T/run.sh"
 
-count() { grep -c "^$1" "$T/launches" 2>/dev/null; true; }
+count() {
+    grep -c "^$1" "$T/launches" 2>/dev/null
+    true
+}
 # expect <description> <want launches so far> <want running: 0|1>
 expect() {
     local d=$1 wantn=$2 wantrun=$3 gotn running

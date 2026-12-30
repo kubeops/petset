@@ -239,6 +239,26 @@ Two PetSets share one failover group: `kafka` (6 pods) and `mm2` (2 pods, one pe
 keeps topic names the same on both sides, so a consumer needs no renaming after the move; the price is that the
 mirror direction must never be reversed while the other direction is live (a loop), which the marker enforces.
 
+How `mm2-entry.sh` launches MirrorMaker 2 matters as much as the marker:
+
+- **`--clusters <own DC alias>`.** Heartbeats are on by default, and MirrorMaker 2 then builds a herder for BOTH
+  directions of a pair (`MirrorMakerConfig.clusterPairs`, "a herder is created even if `x->y.enabled=false`"). Without
+  `--clusters`, `mm2-0` also ran a `dca->dcb` herder that joined the Connect group `dca-mm2` on cluster B, the group
+  `mm2-1` owns, and `mm2-1` ran a `dcb->dca` herder on cluster A. A herder acts on whatever connector config the
+  group's config topic holds, and only a herder that BECOMES leader rewrites that config, once, without a retry.
+  `--clusters dcb` on `mm2-1` leaves exactly one herder, `dca->dcb`. The properties file must come before
+  `--clusters`, which takes several values and would swallow it.
+- **A positive reading of the marker, or no mirror.** A mirror starts only when the marker names a known DC that is
+  not the pod's own. An empty, unreadable or unknown marker starts nothing and stops a running mirror (it used to
+  differ from the DC name and start one).
+- **Three brokers in both clusters before a launch.** MirrorMaker 2 creates its offset-syncs, checkpoints and
+  heartbeats topics once, at start, with replication factor 3, and does not retry. A mirror launched while one
+  cluster had a single registered broker ran for good without its offset-syncs topic and copied 18 of 1314 records.
+- **Exactly-once source support** (`exactly.once.source.support`, `dedicated.mode.enable.internal.rest`, a
+  `read_committed` source consumer): the copied records and the source offsets are committed in one transaction on
+  the target, so a restart resumes after the last copied record. See "What was measured" for what it removes and
+  what it costs.
+
 ## Unplanned DC loss
 
 1. The failover controller moves the Lease to `dc-b` and writes `dc-b` into the marker of `dc-b`. `mm2-1` sees that
@@ -250,10 +270,31 @@ mirror direction must never be reversed while the other direction is live (a loo
 
 ## Planned switchover
 
-Stop producers on the active cluster, wait until the end offsets of the two clusters match (mirror lag 0), then flip
-the markers. MM2 keeps its source offsets in an internal topic on the target; the reverse direction's stale copy (`mm2-offsets.dca.internal` on B when returning to `dc-a`) has
-to be deleted first, or the new mirror resumes from an old position and copies the tail again. Zero records are lost because nothing is
-produced between the drain and the flip.
+Stop producers on the active cluster, wait until the mirror has copied everything (count the records of both
+clusters: with exactly-once mirroring the end offsets of the target run ahead of the source's by one commit marker
+per transaction and partition, so they no longer count records), then:
+
+1. Delete the offsets topic of the **reverse** flow while no mirror runs (`mm2-offsets.dca.internal` on B when
+   returning to `dc-a`). MM2 keeps its source offsets there. Its copy is the position A had when the old mirror last
+   ran; the data of the rebuilt A now differs, so the new mirror would resume from an old position and copy the
+   tail again. Without the topic the new mirror starts at `latest`. Measured: the same run with the deletion removed
+   ended with **1508 duplicated records on B** (the 1500 of `p2` and 8 more, copied a second time; none lost), failing the
+   duplicate check, with exactly-once mirroring on. Exactly-once cannot help: re-copying from a stale position is a
+   correct copy of what the source holds. Resetting offsets through the Connect REST API (KIP-875) would avoid the
+   delete, but in 3.9.1 the dedicated-mode REST server registers only `InternalMirrorResource`, so this stays a delete of one topic.
+2. Flip the marker of the DC that STOPS mirroring first (`dc-a`, whose `mm2-0` mirrors B into A), and wait until that
+   mirror is gone. Both directions alive at once is a loop under `IdentityReplicationPolicy`.
+3. Flip the marker of the DC that starts mirroring (`dc-b`), and wait until the new mirror reads.
+4. Let producers resume only when a **canary round** has reached the passive cluster on every partition: keyed
+   records written to the active cluster until one whole round (36 records, every partition) is on the other side.
+   With `latest`, a record written before a task reads its partition is never copied, and the tasks of a restarted
+   mirror start in more than one step. Canaries written before the tasks read are lost on purpose; the proving
+   round is the evidence.
+
+Zero records are lost because nothing is produced between the drain and the proof that the mirror reads. The earlier
+gates were a fixed 70 s wait, then the advance of the mirrored heartbeat topic (`dca.heartbeats` on B). The heartbeat
+topic advanced only because of the reverse herder that `--clusters` removed, and said nothing about the partitions
+of `orders`; the fixed wait did not know when the markers reached the pods.
 
 ## Failback
 
@@ -266,40 +307,86 @@ caught up, do a planned switchover to move the active role home.
 ## What was measured
 
 All figures are from the real two-cluster kind runs described under "Verified", a producer at 50 records a second
-with `acks=all`. RTO excludes failure detection, which the played controller does at once; a real controller adds
-its Lease timeout. The marker reaches a pod through a ManifestWork and the kubelet's ConfigMap sync, which is part of
-the failback figure.
+with `acks=all`, and from five consecutive runs of `hack/e2e-arch.sh kafka` on the final manifests (all five passed all
+25 checks, in 20 to 23 minutes each). RTO excludes failure detection, which the played controller does at once; a real
+controller adds its Lease timeout. The marker reaches a pod through a ManifestWork and the kubelet's ConfigMap sync,
+which is part of the failback figures. Run by run, in the order 1 to 5:
 
 - Power off `dc-a` (three brokers and `mm2-0`): the first acknowledged write on cluster B, after the played client
-  re-point, 2.4 s after the kill. There is no promotion step.
-- Loss: producer `p1` (`acks=all`, 50 a second) had 1599 acknowledged records on A; 0 absent on B. Not forced: a
-  non-zero un-mirrored tail (the mirror was never behind on this link).
-- Consumer group `g1` resumed on B from the offsets MM2 had synced: it re-read **55 records** it had already consumed
-  (at-least-once) and missed none.
-- Return of `dc-a`: its brokers came back with their data; `mm2-0` stayed idle (stale marker). A holds 0 records B lacks.
-- Rebuild of A as a mirror of B (delete the stale topic, marker with `backfill`): A and B both 3099 records, identical.
-- Failback by planned switchover: producers stopped, end offsets equal (3099/3099), markers flipped; first
-  acknowledged write on A 72.7 s later, of which about 70 s is the fixed wait for the markers to reach the pods and for
-  `mm2-1` to restart. The mirror A to B had then caught up 66.7 s after the first write on A (3000 new records).
-- Final: A 6099 records, B 6099, 0 duplicates on either side, 0 on one side but not the other.
+  re-point, 2.7 s after the kill in every run. There is no promotion step.
+- Loss: `p1` (`acks=all`, 50 a second) had 5423, 5423, 5401, 5407 and 5403 acknowledged records on A; **0, 1, 0, 3 and 2**
+  were absent on B (the mirror lag measured just before the kill was 0 every time, and the check allows that lag
+  plus 100). Not forced: a larger un-mirrored tail.
+- Consumer group `g1` resumed on B from the offsets MM2 had synced: it re-read 229, 187, 134, 141 and 203 records it had
+  already consumed (at-least-once) and missed none.
+- Return of `dc-a`: its brokers came back with their data; `mm2-0` stayed idle (stale marker). A held 0, 1, 0, 3 and 2
+  records B lacked, none of which reached B, and the canary written to the stale A did not either.
+- Rebuild of A as a mirror of B (delete the stale topic, marker with `backfill`): A and B identical, 6923, 6922,
+  6901, 6904 and 6901 records, within 5 polls.
+- Failback by planned switchover: producers stopped, the reverse offsets topic deleted, the marker of `dc-a` flipped
+  (`mm2-0` stopped), then the marker of `dc-b` (`mm2-1` launched). `mm2-1` was launched 82.0, 111.4, 20.4, 54.7 and 52.9 s
+  after the drain (marker delivery to the pod dominates, which is why a fixed wait cannot be right). The canary gate
+  passed after 139.6, 130.8, 78.2, 112.7 and 116.4 s; the first acknowledged write on A came 162.1, 147.3, 106.3, 141.2 and
+  139.0 s after the drain. **In four of the five runs the first canary round, written right after the launch, was lost
+  entirely (36 of 36 records)**: the tasks of a fresh mirror had not read their partitions yet. These are the records
+  a producer would have lost at the old fixed wait; with the gate the producers write only after a whole round
+  has arrived. The mirror then caught up 27.6, 27.8, 15.6, 21.6 and 21.5 s after `p3` (3000 records) finished.
+- Final: A and B hold the same records in every run (9923, 9922, 9901, 9904 and 9901), **0 duplicates on either side in
+  all five runs, 0 on one side but not the other**, every record `p3` was told was acknowledged on both.
+
+**What the two MirrorMaker 2 changes were measured to do** (experiments on the kind test bed, same images):
+
+- The loop is deterministic with the old launch. Heartbeats are on, so `mm2-0` built a `dca->dcb` herder against
+  cluster B, joined group `dca-mm2` and, as the only member, started the stored `enabled: true` tasks of the flow
+  `mm2-1` had left there, then rewrote the config to `enabled: false` 12 s later. With the rewrite made to fail
+  (the config topic refusing the write, `max.message.bytes=10`, the leader logs `Failed to configure ... connector`
+  once and never retries) the rogue `dca->dcb` tasks and the real `dcb->dca` tasks ran together: **7910 and 10600
+  records became 462193 and 603670 within a minute of the launch and 6.8 million before the marker stopped `mm2-0`**.
+- The loss is deterministic too. After a rebuild the stored config on B said `enabled: false` (written by `mm2-0`'s
+  herder). With the write at the planned switchover made to fail, `mm2-1` launched, was the leader, failed to write
+  `enabled: true`, and never retried: 50 canaries written to A over 3.5 minutes, **0 reached B**, and removing the fault
+  did not restart the mirror. Natural runs reach the same state when `mm2-1` is not the leader at the right moment
+  (one run: the mirror caught up 564 s after the first write on A, and 258 records were lost).
+- With `--clusters`, `mm2-1` logs `Targeting clusters [dcb]`, `creating herder for dca->dcb` and `starting with 1 herders`.
+  Every run asserts it.
+- Exactly-once mirroring, forced restarts of the mirror process on a topic written at 50 a second, 9000 records:
+  graceful restarts (three SIGTERM) after a warm-up gave exact copies with and without it; **three SIGKILLs gave 20092
+  records on B (4712 values present more than once) without it and exactly 9000, 0 duplicates, 0 missing with it.**
+  Restarts within 20 s of the first record of a new topic, before any offset was committed, lost records either way
+  (148 without exactly-once, 331 with it: the restarted tasks begin at `latest`).
 
 ## Limits
 
 - **An unplanned loss loses the un-mirrored tail.** MM2 has no synchronous mode. The size of the tail is the mirror
-  lag at the failure; monitor it (`kafka-get-offsets` on both sides) and decide what lag you can accept.
+  lag at the failure; monitor it and decide what lag you can accept. With exactly-once mirroring do not read the lag
+  from end offsets: the target's end offsets run ahead of the source's by one transaction commit marker per
+  transaction and partition (a run showed B 13 offsets ahead in each partition after three minutes with identical
+  data), so the difference is negative. Count records with a `read_committed` consumer, as the test does, or use the
+  MirrorSourceConnector metrics (`replication-latency-ms`, `record-age-ms`; named in the Kafka documentation, not
+  exercised here).
 - **Consumers see duplicates after the move**, because offset sync is periodic. Consumers must be idempotent.
 - **A stale marker does not fence a partition.** If the old active DC is still alive but cut off, producers
   pointed at it keep writing to the wrong cluster. Fencing is the failover controller's Lease check, not this design.
-- **A planned switchover must wait for the mirror to run.** With `offset.reset = latest`, a record written to the new
-  active cluster before `mm2` on the passive side is reading is never copied to it. A rerun with a slower `mm2-1` lost 258
-  of the 3000 records produced right after the markers were flipped; the test now waits until the mirrored heartbeat
-  topic advances before producers resume.
-- **Mirroring is at-least-once.** Every marker change restarts `mm2`, and a restart can copy the records after the last
-  offset commit again. One run of five ended with one record present twice on both clusters (the producer had been
-  acknowledged once); the test bounds duplicates by one commit interval of its writers and requires that none is lost.
-- Mirror direction reversal with `IdentityReplicationPolicy` can loop. The marker allows exactly one mirror; the
-  planned switchover resets the reverse offsets topic. Do not run both directions.
-- Transactions and exactly-once do not survive the move: transactional state and producer ids are per cluster.
+- **A planned switchover must wait for the mirror to READ.** With `offset.reset = latest`, a record written to the new
+  active cluster before the tasks of `mm2` on the passive side read their partitions is never copied. A run with a
+  slow `mm2-1` lost 258 of the 3000 records produced right after the markers were flipped, and in four of five later
+  runs the first 36-record canary round written right after the launch was lost the same way. The gate is a canary
+  round that reaches the passive cluster on every partition; neither a fixed wait nor the mirrored heartbeat topic
+  proves that. The heartbeat gate was removed because that topic advanced only through the reverse herder.
+- **Mirroring is exactly-once only when the offsets exist.** The records and the source offsets are committed in one
+  transaction, so a SIGKILL of a warmed-up mirror copied nothing twice. A restart before the first commit starts at
+  `latest` and loses what was written meanwhile, with or without exactly-once.
+- **Exactly-once costs the offset arithmetic.** Commit markers occupy offsets on the target (see the first limit), the
+  mirror needs the internal REST server (port 8083 of the `mm2` pod) and a source consumer that reads only committed
+  records, and the tasks start a little later than plain ones. A consumer that is fed continuously never goes idle,
+  so a record count must be capped.
+- **A mirror must not launch before both clusters have three brokers.** MM2 creates some topics once, without a retry
+  (see "How `mm2-entry.sh` launches MirrorMaker 2"). The pod waits up to 40 attempts, then launches anyway.
+- Mirror direction reversal with `IdentityReplicationPolicy` can loop. The marker allows exactly one mirror and
+  `--clusters` leaves one herder per pod; the planned switchover resets the reverse offsets topic and stops the old
+  mirror before it starts the new one. Do not run both directions.
+- Transactions of YOUR applications do not survive the move: transactional state and producer ids are per cluster
+  (the exactly-once above concerns only the mirror's own copy).
 - Two clusters and two votes cannot fail over automatically; see the README on the third vote.
 - Pod readiness in PetSet is the last ManifestWork feedback; a lost Member keeps its last "Ready".
 - Not a hardening guide: plaintext listeners, no ACLs.
@@ -317,7 +404,7 @@ and pod scripts in the manifests, the loss of a whole Member cluster, its return
 between the node containers) and `*.svc.slice.local` DNS (one dnsmasq, synced from the pods of all three clusters), and
 the failover controller's Lease, which was never run (its decisions are the script's steps).
 
-**Two defects the real runs found, both fixed in the manifests:**
+**Defects the real runs found, all fixed in the manifests and the pod script:**
 
 1. With `consumer.auto.offset.reset = latest` a rebuilt (empty) cluster stayed empty: the source held 3111 records and
    0 were copied. The marker ConfigMap now carries an optional `backfill` key, read at each mirror launch, that
@@ -325,6 +412,16 @@ the failover controller's Lease, which was never run (its decisions are the scri
 2. With `earliest` as the default, the planned switchover replayed the whole topic into the other cluster (1500
    duplicates). The planned switchover must delete the stale offsets topic of the **reverse** flow
    (`mm2-offsets.dca.internal` on B), not `mm2-offsets.dcb.internal` as first written, and the default is `latest`.
+3. A mirror loop (170331 records from about 3200) and a mirror that stayed off for 564 s (258 records lost) came from
+   the launch with no `--clusters`: each `mm2` pod also ran the reverse herder and shared the other DC's Connect
+   group and stored connector config. Reproduced on demand (see "What was measured"); fixed by `--clusters <own DC alias>`.
+4. An empty marker started a mirror (an empty read differs from the DC name). Fixed in `mm2-entry.sh`; proven by
+   `hack/dcdr/k8s/mm2-entry-selftest.sh`, which fails 11 of its 12 checks against the old script and passes all 12 against the new one.
+5. A mirror launched while a cluster had one registered broker never created its offset-syncs topic and copied 18 of
+   1314 records. Fixed by waiting for three brokers in both clusters before a launch.
+6. A duplicated record after a restart (one run of five) and tripled data after a SIGKILL. Fixed by exactly-once
+   source support, which makes the end offsets of a mirrored cluster unusable as a record count (the case now counts
+   records).
 
 **Not verified:** a non-zero un-mirrored tail; consumers with transactions; a partition; MM2 at larger volumes; more than
 one topic; ACLs and TLS; Strimzi or the Kafka operator.
