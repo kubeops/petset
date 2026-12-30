@@ -1,0 +1,77 @@
+# Hub cluster.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: pg
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 4
+  serviceName: pg-pods
+  # Parallel: a surviving DC must be able to recreate its pods while the other DC is down.
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: pg
+  selector:
+    matchLabels:
+      app: pg
+  template:
+    metadata:
+      labels:
+        app: pg
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: postgres:18
+          command: ["bash", "/scripts/pg-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pg-auth
+                  key: POSTGRES_PASSWORD
+          ports:
+            - name: pg
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/pg
+            - name: active
+              mountPath: /etc/pgactive
+      volumes:
+        - name: scripts
+          configMap:
+            name: pg-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: pg-conf
+            items:
+              - key: topology
+                path: topology
+              - key: postgresql.dcdr.conf
+                path: postgresql.dcdr.conf
+        - name: active
+          configMap:
+            name: pg-active
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

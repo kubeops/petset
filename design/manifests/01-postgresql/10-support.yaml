@@ -1,0 +1,132 @@
+# Applied to EACH Member (dc-a and dc-b), wrapped in a ManifestWork per Member
+# (hack/dcdr/lib.sh mwork, or a ManifestWorkReplicaSet). PetSet delivers only the
+# pods and their claims; everything a pod mounts or resolves must already be there.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: pg
+  ports:
+    - name: pg
+      port: 5432
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pg-auth
+  namespace: demo
+stringData:
+  POSTGRES_PASSWORD: change-me
+---
+# Who is where. Columns: pod, data center, upstream ("-" = bootstraps as primary).
+# One cross-DC stream (pg-2 from pg-0); pg-1 and pg-3 cascade inside their own DC.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-conf
+  namespace: demo
+data:
+  topology: |
+    pg-0 dc-a -
+    pg-1 dc-a pg-0
+    pg-2 dc-b pg-0
+    pg-3 dc-b pg-2
+  postgresql.dcdr.conf: |
+    listen_addresses = '*'
+    wal_level = replica
+    hot_standby = on
+    hot_standby_feedback = on
+    max_wal_senders = 10
+    wal_keep_size = 2GB
+    wal_log_hints = on
+    synchronous_commit = on
+    wal_receiver_timeout = 10s
+    wal_sender_timeout = 10s
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-scripts
+  namespace: demo
+data:
+  pg-entry.sh: |
+    #!/bin/bash
+    # PetSet pod entrypoint. PLAYED agent logic lives here: bootstrap, basebackup,
+    # self-fencing and rewind of a returning former primary. A database operator does
+    # this in production; PetSet itself only starts the pod.
+    set -u
+    PGDATA=/var/lib/postgresql/data/pgdata
+    ME=$(hostname)
+    read -r MYDC UP < <(awk -v p="$ME" '$1==p{print $2, $3}' /etc/pg/topology)
+    PEERS=$(awk -v p="$ME" '$1!=p{print $1}' /etc/pg/topology)
+    DOM=pg-pods.${POD_NAMESPACE}.svc.slice.local
+    export PGCONNECT_TIMEOUT=3 PGPASSWORD="$POSTGRES_PASSWORD"
+    log() { echo "pg-entry[$ME]: $*"; }
+    PGH=/var/lib/postgresql
+    mkdir -p "$PGH"; printf '*:*:*:repl:%s\n*:*:*:postgres:%s\n' "$POSTGRES_PASSWORD" "$POSTGRES_PASSWORD" >"$PGH/.pgpass"
+    chown postgres:postgres "$PGH/.pgpass"; chmod 600 "$PGH/.pgpass"
+    mkdir -p "$PGDATA"; chown postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
+    active() { cat /etc/pgactive/active-dc 2>/dev/null | tr -d '[:space:]'; }
+    # print the first peer that answers as a writable primary
+    primary_peer() {
+      for p in $PEERS; do
+        r=$(psql -h "$p.$DOM" -U repl -d postgres -Atc 'select pg_is_in_recovery()' 2>/dev/null)
+        if [ "$r" = f ]; then echo "$p"; return 0; fi
+      done
+      return 1
+    }
+    basebackup() { # <peer>
+      until gosu postgres pg_basebackup -h "$1.$DOM" -U repl -D "$PGDATA" -R -X stream; do log "basebackup from $1 failed, retry"; rm -rf "${PGDATA:?}"/*; sleep 5; done
+    }
+    enable_conf() {
+      grep -q dcdr "$PGDATA/postgresql.conf" || echo "include '/etc/pg/postgresql.dcdr.conf'" >>"$PGDATA/postgresql.conf"
+      grep -q 'host replication' "$PGDATA/pg_hba.conf" && return
+      printf 'host all all 0.0.0.0/0 scram-sha-256\nhost replication all 0.0.0.0/0 scram-sha-256\n' >>"$PGDATA/pg_hba.conf"
+    }
+    if [ ! -s "$PGDATA/PG_VERSION" ]; then
+      while true; do
+        # follow the configured upstream (one cross-DC stream, then cascade inside the DC) when it is up
+        if [ "$UP" != "-" ] && [ "$(psql -h "$UP.$DOM" -U repl -d postgres -Atc 'select 1' 2>/dev/null)" = 1 ]; then
+          log "cloning upstream $UP"; basebackup "$UP"; break
+        fi
+        pp=$(primary_peer)
+        if [ -n "$pp" ]; then log "found primary $pp, cloning it"; basebackup "$pp"; break; fi
+        if [ "$UP" = "-" ] && [ "$(active)" = "$MYDC" ]; then
+          log "no primary anywhere and this is the active DC: initdb"
+          gosu postgres initdb -D "$PGDATA" --data-checksums --auth-local=trust --auth-host=scram-sha-256 -U postgres >/dev/null
+          enable_conf
+          gosu postgres pg_ctl -D "$PGDATA" -o "-c listen_addresses=''" -w start >/dev/null
+          gosu postgres psql -v ON_ERROR_STOP=1 -c "alter role postgres password '$POSTGRES_PASSWORD'" \
+            -c "create role repl login replication password '$POSTGRES_PASSWORD'" \
+            -c "grant execute on function pg_ls_dir(text,boolean,boolean), pg_stat_file(text,boolean), pg_read_binary_file(text), pg_read_binary_file(text,bigint,bigint,boolean) to repl"
+          gosu postgres pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null
+          break
+        fi
+        log "waiting: no primary yet and not the bootstrap pod of the active DC"; sleep 5
+      done
+    elif [ ! -e "$PGDATA/standby.signal" ]; then
+      # a former primary: refuse to be writable next to a newer primary, or when this DC is not active
+      while true; do
+        pp=$(primary_peer)
+        if [ -n "$pp" ]; then
+          log "primary $pp is up: rewinding to it and joining as standby"
+          gosu postgres postgres --single -D "$PGDATA" postgres </dev/null >/dev/null 2>&1
+          gosu postgres pg_rewind --target-pgdata="$PGDATA" --source-server="host=$pp.$DOM user=repl dbname=postgres" --write-recovery-conf || { log "pg_rewind failed, re-clone"; rm -rf "${PGDATA:?}"/*; basebackup "$pp"; }
+          break
+        fi
+        [ "$(active)" = "$MYDC" ] && { log "no other primary and DC is active: resuming as primary"; break; }
+        log "FENCED: not the active DC and no primary to follow; not starting"; sleep 5
+      done
+    fi
+    enable_conf
+    exec gosu postgres postgres -D "$PGDATA"

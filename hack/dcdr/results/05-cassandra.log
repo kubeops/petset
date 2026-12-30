@@ -1,0 +1,39 @@
+
+=== [02:34:46] deploy: 6 nodes, two Cassandra DCs (design/manifests/05-cassandra); nodes bootstrap one at a time
+  ring: 6 of 6 nodes UN
+
+=== [02:42:46] steady state: lq (LOCAL_QUORUM) and eq (EACH_QUORUM) writers in dca, 50/s each
+  acked so far: lq 1095, eq 1080
+
+=== [02:43:11] UNPLANNED: power off the whole dc-a cluster
+  RESULT: kill to first acknowledged LOCAL_QUORUM write in dcb (client started in dcb at once): 2.3 s; no promotion, no election, no controller
+  RESULT: EACH_QUORUM writer started in dcb while dca is down: 301 failed, 0 acknowledged (EACH_QUORUM needs a quorum in both DCs, so it must fail now)
+  eq writer (EACH_QUORUM, ran in dca) failures after the kill: 0  acked: 1081; lq acked 1097 (its dca coordinators are gone)
+  RESULT: unplanned loss as seen from dcb: lq was told 1097, 0 not readable in dcb during the outage; eq (EACH_QUORUM) was told 1081, 0 absent (expected 0)
+
+=== [02:43:39] DC-A RETURNS: the nodes keep their data; hints and repair converge the DCs
+  RESULT: ring whole again (6 of 6 UN) 63.8 s after dc-a was started
+  after 15 s: dcb reads 6299 ids, dca reads 0 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 4119
+  after 30 s: dcb reads 7062 ids, dca reads 7027 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 43
+  after 45 s: dcb reads 7827 ids, dca reads 7788 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 40
+  after 60 s: dcb reads 8592 ids, dca reads 8553 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 39
+  after 75 s: dcb reads 9358 ids, dca reads 9320 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 38
+  after 90 s: dcb reads 10122 ids, dca reads 10086 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 37
+  after 105 s: dcb reads 10888 ids, dca reads 10853 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 37
+  after 120 s: dcb reads 11655 ids, dca reads 11620 ids (LOCAL_ONE), lq ids missing on dcb: 0, lb ids missing on dca: 38
+
+=== [02:46:57] nodetool repair of the keyspace from one node per DC (anti-entropy for what hints did not cover)
+  RESULT: after hints and repair every acknowledged write is present at CL ALL: the union of acknowledged ids is 12362, found 12377, acknowledged but missing: 0
+
+=== [02:47:05] FAILBACK / planned switchover: nothing moves; clients simply go back to dca
+  RESULT: planned switchover (clients back in dca): la was told 1175, 14 absent in dcb after 25 s (the cross-DC copy is asynchronous to the acknowledgement, so this is the lag window, not loss)
+  RESULT: final at CL ALL: 14492 ids; acknowledged but missing: 0
+
+##### SUMMARY (cassandra)
+kill to first acknowledged LOCAL_QUORUM write in dcb (client started in dcb at once): 2.3 s; no promotion, no election, no controller
+EACH_QUORUM writer started in dcb while dca is down: 301 failed, 0 acknowledged (EACH_QUORUM needs a quorum in both DCs, so it must fail now)
+unplanned loss as seen from dcb: lq was told 1097, 0 not readable in dcb during the outage; eq (EACH_QUORUM) was told 1081, 0 absent (expected 0)
+ring whole again (6 of 6 UN) 63.8 s after dc-a was started
+after hints and repair every acknowledged write is present at CL ALL: the union of acknowledged ids is 12362, found 12377, acknowledged but missing: 0
+planned switchover (clients back in dca): la was told 1175, 14 absent in dcb after 25 s (the cross-DC copy is asynchronous to the acknowledgement, so this is the lag window, not loss)
+final at CL ALL: 14492 ids; acknowledged but missing: 0

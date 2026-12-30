@@ -57,6 +57,10 @@ func (c *ClusterSpreadConstraint) Validate() error {
 		return fmt.Errorf("failoverGroupRef.name must not be empty")
 	}
 
+	if fp.InitialActiveDC != "" && !c.IsMemberDC(fp.InitialActiveDC) {
+		return fmt.Errorf("failoverPolicy.initialActiveDC %q must be the clusterName of a distributionRule whose role is Member", fp.InitialActiveDC)
+	}
+
 	switch fp.Mode {
 	case "":
 		// derived, nothing to check
@@ -72,4 +76,19 @@ func (c *ClusterSpreadConstraint) Validate() error {
 		return fmt.Errorf("mode must be TwoDC or ThreeDC, got %q", fp.Mode)
 	}
 	return nil
+}
+
+// IsMemberDC reports whether dc is the clusterName of a distribution rule whose
+// role is Member (or empty, which defaults to Member).
+func (c *ClusterSpreadConstraint) IsMemberDC(dc string) bool {
+	if c == nil || dc == "" {
+		return false
+	}
+	for i := range c.DistributionRules {
+		r := &c.DistributionRules[i]
+		if r.ClusterName == dc && (r.Role == "" || r.Role == DCRoleMember) {
+			return true
+		}
+	}
+	return false
 }

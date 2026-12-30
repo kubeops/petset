@@ -1,0 +1,48 @@
+
+=== [01:22:23] deploy: 6 brokers (two KRaft clusters) + 2 MirrorMaker 2 pods from design/manifests/03-kafka
+  cluster A brokers: 3, cluster B brokers: 3
+Created topic orders.
+  mm2-1 (dc-b, passive) log: mm2: dc-b is passive, mirroring dca -> dcb (offset reset latest)
+  topics on B after mirroring starts: __consumer_offsets dca.checkpoints.internal dca.heartbeats heartbeats mm2-configs.dca.internal mm2-offsets.dca.internal mm2-status.dca.internal orders 
+
+=== [01:25:20] steady state: producer p1 (acks=all, 50/s) and consumer group g1 on cluster A
+  A end offsets: 1257, B end offsets: 1321 (mirror lag in records: -64)
+  group g1 on A: committed=1466 lag=49
+  group g1 on B (synced by MM2): committed=1280
+
+=== [01:25:53] UNPLANNED: power off the whole dc-a cluster (brokers and mm2-0)
+
+=== [01:25:54] PLAYED failover controller: dc-b becomes active; clients move to cluster B
+  RESULT: kill to first acknowledged write on cluster B (clients re-pointed at once by the played controller): 2.4 s (no promotion step: cluster B was already writable)
+  p1 had 1599 records acknowledged on A before the kill
+  RESULT: unplanned loss: p1 had 1599 acknowledged records on A, 0 are absent on B (the un-mirrored tail; MM2 is asynchronous)
+
+=== [01:26:45] consumer group g1 resumes on cluster B from the offsets MM2 synced
+  RESULT: g1 on A consumed 1599 values before the kill; after the move to B it re-read 55 of them (duplicates, at-least-once) and 0 of B's records were never delivered to g1 (gaps)
+
+=== [01:27:47] DC-A RETURNS (its marker is stale, so mm2-0 stays idle: it must not mirror into stale topics)
+  cluster A brokers back: 3
+  RESULT: on return, cluster A holds 0 records that B never received (stranded tail; they were acknowledged to p1 but not mirrored)
+  mm2-0 (dc-a) says: 
+
+=== [01:29:09] rebuild A as a mirror of B: delete the stale topic, flip dc-a's marker so mm2-0 mirrors B to A
+  rebuild: A end offsets 3099, B 3099 after 26 polls
+  A and B now: 3099 / 3099 records; A minus B: 0; B minus A: 0
+  RESULT: after rebuild, cluster A is a copy of B: identical
+
+=== [01:32:42] FAILBACK: planned switchover to dc-a: drain, wait for lag 0, reset MM2 state of the reverse direction, flip
+  end offsets A=3099 B=3099
+  RESULT: planned switchover to dc-a: producers stopped to first acknowledged write on A 72.7 s (includes a fixed 70 s wait for the markers to reach the pods and mm2-1 to restart)
+  RESULT: mirror A to B caught up 66.7 s after the first write on A (end offsets A=6099 B=6099)
+  p3 acknowledged 3000; on A: 3000, on B: 3000
+  RESULT: final: A has 6099 records (0 duplicates), B has 6099 (0 duplicates); records on A not on B: 0, on B not on A: 0
+
+##### SUMMARY (kafka)
+kill to first acknowledged write on cluster B (clients re-pointed at once by the played controller): 2.4 s (no promotion step: cluster B was already writable)
+unplanned loss: p1 had 1599 acknowledged records on A, 0 are absent on B (the un-mirrored tail; MM2 is asynchronous)
+g1 on A consumed 1599 values before the kill; after the move to B it re-read 55 of them (duplicates, at-least-once) and 0 of B's records were never delivered to g1 (gaps)
+on return, cluster A holds 0 records that B never received (stranded tail; they were acknowledged to p1 but not mirrored)
+after rebuild, cluster A is a copy of B: identical
+planned switchover to dc-a: producers stopped to first acknowledged write on A 72.7 s (includes a fixed 70 s wait for the markers to reach the pods and mm2-1 to restart)
+mirror A to B caught up 66.7 s after the first write on A (end offsets A=6099 B=6099)
+final: A has 6099 records (0 duplicates), B has 6099 (0 duplicates); records on A not on B: 0, on B not on A: 0

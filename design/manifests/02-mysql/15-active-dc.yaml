@@ -1,0 +1,10 @@
+# One per Member, written by the failover controller's agent. A pod of a DC that is not
+# the active one starts with offline_mode=ON (no application can connect).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-active
+  namespace: demo
+data:
+  active-dc: |
+    dc-a

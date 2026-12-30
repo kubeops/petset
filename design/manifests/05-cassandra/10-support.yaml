@@ -1,0 +1,62 @@
+# Applied to EACH Member, wrapped in a ManifestWork per Member.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: cassandra
+  ports:
+    - name: cql
+      port: 9042
+    - name: storage
+      port: 7000
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-conf
+  namespace: demo
+data:
+  # pod, Cassandra data center name. Seeds: the first pod of each DC.
+  topology: |
+    cassandra-0 dca
+    cassandra-1 dca
+    cassandra-2 dca
+    cassandra-3 dcb
+    cassandra-4 dcb
+    cassandra-5 dcb
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-scripts
+  namespace: demo
+data:
+  cassandra-entry.sh: |
+    #!/bin/bash
+    # Cassandra is leaderless: there is no role to assign and nothing to promote. This script
+    # only fixes the data center name, the seeds, and the join order of the very first start
+    # (nodes must bootstrap one at a time).
+    set -u
+    ME=$HOSTNAME; ORD=${ME##*-}
+    DOM=cassandra-pods.${POD_NAMESPACE}.svc.slice.local
+    read -r MYDC < <(awk -v p="$ME" '$1==p{print $2}' /etc/cassandra-dcdr/topology)
+    SEEDS=cassandra-0.$DOM,cassandra-3.$DOM
+    if [ ! -d /var/lib/cassandra/data/system ] && [ "$ORD" != 0 ]; then
+      prev=cassandra-$((ORD - 1)).$DOM
+      echo "cassandra-entry: first start, waiting for $prev to have joined"
+      until cqlsh "$prev" -e 'select now() from system.local' >/dev/null 2>&1; do sleep 5; done
+    fi
+    export CASSANDRA_CLUSTER_NAME=dcdr CASSANDRA_DC=$MYDC CASSANDRA_RACK=rack1
+    export CASSANDRA_ENDPOINT_SNITCH=GossipingPropertyFileSnitch CASSANDRA_SEEDS=$SEEDS
+    export MAX_HEAP_SIZE=512M HEAP_NEWSIZE=128M
+    exec docker-entrypoint.sh cassandra -f

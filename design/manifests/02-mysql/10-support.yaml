@@ -1,0 +1,130 @@
+# Applied to EACH Member, wrapped in a ManifestWork per Member.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-pods
+  namespace: demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: mysql
+  ports:
+    - name: mysql
+      port: 3306
+    - name: gr
+      port: 33061
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mysql-auth
+  namespace: demo
+stringData:
+  MYSQL_ROOT_PASSWORD: change-me
+  MYSQL_ROOT_HOST: "%"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-conf
+  namespace: demo
+data:
+  # pod, data center, role in its group
+  topology: |
+    mysql-0 dc-a bootstrap
+    mysql-1 dc-a join
+    mysql-2 dc-a join
+    mysql-3 dc-b bootstrap
+    mysql-4 dc-b join
+    mysql-5 dc-b join
+  # data center, Group Replication group name (UUID)
+  groups: |
+    dc-a aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+    dc-b bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-scripts
+  namespace: demo
+data:
+  mysql-entry.sh: |
+    #!/bin/bash
+    # PetSet pod entrypoint. The "agent" function is PLAYED operator logic: it forms and
+    # rejoins the in-DC Group Replication group, reboots it after a complete outage, and
+    # sets up the cross-DC channel. A database operator does this in production.
+    set -u
+    ME=$HOSTNAME; ORD=${ME##*-}
+    CONF=/etc/mysql-dcdr
+    read -r MYDC ROLE < <(awk -v p="$ME" '$1==p{print $2, $3}' $CONF/topology)
+    DOM=mysql-pods.${POD_NAMESPACE}.svc.slice.local
+    SEEDS=$(awk -v d="$MYDC" -v dom="$DOM" '$2==d{printf "%s%s.%s:33061", s, $1, dom; s=","}' $CONF/topology)
+    PEERS=$(awk -v d="$MYDC" -v p="$ME" '$2==d && $1!=p{print $1}' $CONF/topology)
+    GROUP=$(awk -v d="$MYDC" '$1==d{print $2}' $CONF/groups)
+    ACTIVE=$(tr -d '[:space:]' </etc/mysql-active/active-dc 2>/dev/null)
+    OFFLINE=ON; [ "$ACTIVE" = "$MYDC" ] && OFFLINE=OFF
+    PW=$MYSQL_ROOT_PASSWORD
+    log() { echo "mysql-entry[$ME]: $*"; }
+    q() { mysql -uroot -p"$PW" -h"${H:-127.0.0.1}" -Nse "$1" 2>/dev/null; }
+    grstate() { q "select member_state from performance_schema.replication_group_members where member_id=@@server_uuid"; }
+    # members of my group that some reachable peer sees ONLINE
+    group_online() { for p in $PEERS; do n=$(H=$p.$DOM q "select count(*) from performance_schema.replication_group_members where member_state='ONLINE'"); [ "${n:-0}" -gt 0 ] && return 0; done; return 1; }
+    bootstrap() { q "set global group_replication_bootstrap_group=ON; start group_replication; set global group_replication_bootstrap_group=OFF"; }
+    join() { q "start group_replication"; }
+    agent() {
+      until mysqladmin -uroot -p"$PW" -h127.0.0.1 ping >/dev/null 2>&1; do sleep 2; done
+      if [ ! -e /var/lib/mysql/.dcdr-joined ]; then
+        log "first start: local users (not binlogged), then form or join the group"
+        q "set sql_log_bin=0; reset binary logs and gtids; create user if not exists 'repl'@'%' identified by '$PW'; grant replication slave, backup_admin, clone_admin, group_replication_stream, connection_admin on *.* to 'repl'@'%'; grant select on performance_schema.* to 'repl'@'%'; create user if not exists 'app'@'%' identified by '$PW'; grant all on app.* to 'app'@'%'"
+        q "change replication source to source_user='repl', source_password='$PW', get_source_public_key=1 for channel 'group_replication_recovery'"
+        q "set persist group_replication_recovery_get_public_key=ON"
+        if [ "$ROLE" = bootstrap ]; then bootstrap; else
+          until H=$(awk -v d="$MYDC" '$2==d && $3=="bootstrap"{print $1}' $CONF/topology).$DOM q "select 1" | grep -q 1 && group_online; do sleep 3; done
+          until join && [ "$(grstate)" = ONLINE ]; do sleep 5; done
+        fi
+        q "set persist group_replication_start_on_boot=ON"; touch /var/lib/mysql/.dcdr-joined
+        log "group member state: $(grstate)"
+      else
+        # restart: start_on_boot rejoins; if the whole group was down, reboot it from the member with the most data
+        for i in $(seq 1 15); do [ "$(grstate)" = ONLINE ] && break; sleep 2; done
+        # the recovery credentials did not survive a SIGKILL of the whole DC in the rehearsal (empty user): set them again
+        [ "$(grstate)" = ONLINE ] || q "stop group_replication; change replication source to source_user='repl', source_password='$PW', get_source_public_key=1 for channel 'group_replication_recovery'"
+        while [ "$(grstate)" != ONLINE ]; do
+          if group_online; then join; sleep 5; continue; fi
+          # complete outage: wait for every peer's mysqld (a majority at least), then ALL members run the same
+          # deterministic choice: the most transactions win, the lowest ordinal breaks a tie. One bootstraps.
+          npeers=$(echo $PEERS | wc -w)
+          for t in $(seq 1 40); do
+            reach=0; for p in $PEERS; do [ "$(H=$p.$DOM q "select 1")" = 1 ] && reach=$((reach + 1)); done
+            [ "$reach" = "$npeers" ] && break; sleep 3
+          done
+          [ $((reach + 1)) -gt $(((npeers + 1) / 2)) ] || { log "no majority of the DC is up yet"; continue; }
+          best=$ME; bestg=$(q "select @@gtid_executed" | tr -d '\n')
+          for p in $PEERS; do
+            theirs=$(H=$p.$DOM q "select @@gtid_executed" | tr -d '\n'); [ -z "$theirs" ] && continue
+            if [ "$(q "select gtid_subset('$bestg','$theirs') and not gtid_subset('$theirs','$bestg')")" = 1 ] ||
+               { [ "$(q "select gtid_subset('$bestg','$theirs') and gtid_subset('$theirs','$bestg')")" = 1 ] && [ "${p##*-}" -lt "${best##*-}" ]; }; then best=$p; bestg=$theirs; fi
+          done
+          if group_online; then continue; fi
+          if [ "$best" = "$ME" ]; then log "complete outage: bootstrapping the group from this member"; q "stop group_replication"; bootstrap; fi
+          sleep 8
+        done
+        log "rejoined: $(grstate)"
+      fi
+    }
+    agent &
+    exec docker-entrypoint.sh mysqld --server-id=$((100 + ORD)) --report-host="$ME.$DOM" \
+      --log-bin=binlog --gtid-mode=ON --enforce-gtid-consistency=ON --log-replica-updates=ON \
+      --binlog-checksum=NONE --offline-mode=$OFFLINE \
+      --plugin-load-add=group_replication.so --plugin-load-add=mysql_clone.so \
+      --loose-group-replication-group-name="$GROUP" --loose-group-replication-local-address="$ME.$DOM:33061" \
+      --loose-group-replication-group-seeds="$SEEDS" --loose-group-replication-start-on-boot=OFF \
+      --loose-group-replication-single-primary-mode=ON --loose-group-replication-recovery-get-public-key=ON \
+      --loose-group-replication-member-expel-timeout=5 --loose-group-replication-autorejoin-tries=3 \
+      --innodb-buffer-pool-size=64M --max-connections=100

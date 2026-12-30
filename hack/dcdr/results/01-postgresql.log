@@ -1,0 +1,49 @@
+
+=== [02:22:00] deploy: 4 pods (pg-0,1 in dc-a; pg-2,3 in dc-b) from design/manifests/01-postgresql
+  pg-1 in recovery: t  upstream: pg-0.pg-pods.demo.svc.slice.local
+  pg-2 in recovery: t  upstream: pg-0.pg-pods.demo.svc.slice.local
+  pg-3 in recovery: t  upstream: pg-0.pg-pods.demo.svc.slice.local
+  PetSet: pg    4           13s
+
+=== [02:24:24] steady state: writer w1 (50/s) into pg-0
+  pg-0 rows: 960  pg-2 rows (cross-DC): 967  replay lag on pg-2 (bytes): 0
+
+=== [02:24:45] UNPLANNED: power off the whole dc-a cluster (docker kill of its node)
+  writer w1 had been told 974 inserts were committed
+
+=== [02:24:46] PLAYED failover controller: dc-a is declared lost; promote pg-2, mark dc-b active
+  pg-3 before the repoint: upstream '' (it was cloned from pg-0, not cascaded)
+
+=== [02:24:48] PLAYED agent: repoint pg-3 (and pg-1 when it is back) to the new primary
+  pg-3 after the repoint: upstream pg-2.pg-pods.demo.svc.slice.local
+  RESULT: promotion procedure (kill to pg-2 writable): 1.7 s; kill to first acknowledged write: 2.7 s (excludes failure DETECTION; the played controller acts at once)
+  RESULT: unplanned loss: w1 was told 974 ids were committed, 0 of them absent on the new primary (async replication, the unreplicated tail)
+  PetSet status during the outage (stale feedback of the dead Member): pg    4           38s
+
+=== [02:24:59] DC-A RETURNS with a STALE marker (the controller could not update dc-a while it was down)
+  RESULT: pg-0 (old primary) back as a standby of pg-2.pg-pods.demo.svc.slice.local: 88.6 s after the node was started (pg_rewind in the entrypoint)
+  pg-0 entrypoint log: pg-entry[pg-0]: pg_rewind failed, re-clone|pg-entry[pg-0]: basebackup from pg-2 failed, retry|pg-entry[pg-0]: basebackup from pg-2 failed, retry|pg-entry[pg-0]: basebackup from pg-2 failed, retry|
+  pg-0 postgres log about the rewind: pg_rewind: error: could not translate host name "pg-2.pg-pods.demo.svc.slice.local" to address: Temporary failure in name resolution|pg-entry[pg-0]: pg_rewind failed, re-clone|2026-12-29 20:26:27.325 UTC [649] LOG:  starting backup recovery with redo LSN 0/604F470, checkpoint LSN 0/6058A18, on timeline ID 2|2026-12-29 20:26:27.335 UTC [650] LOG:  started streaming WAL from primary at 0/7000000 on timeline 2|
+  pg-1 right after the return: 974 rows, upstream ''
+
+=== [02:26:28] PLAYED agent: repoint pg-1 (a standby of the old primary) to the new primary
+  pg-1 after the repoint: 6791 rows, upstream 'pg-2.pg-pods.demo.svc.slice.local'
+
+=== [02:26:48] FAILBACK: planned switchover back to dc-a
+  RESULT: planned switchover dc-b to dc-a: write outage (old primary stopped to new primary writable) 0.8 s
+  RESULT: planned switchover: w2 was told 6063 ids were committed, 0 absent on the new primary (expected 0)
+
+=== [02:28:10] final consistency across all four pods
+  pg-0: 10043 c0135914dbafcb777b4f52939bc225fd  recovery=f
+  pg-1: 10043 c0135914dbafcb777b4f52939bc225fd  recovery=t
+  pg-2: 10043 c0135914dbafcb777b4f52939bc225fd  recovery=t
+  pg-3: 10043 c0135914dbafcb777b4f52939bc225fd  recovery=t
+  RESULT: all four pods hold identical data (count + md5 of ids): YES
+
+##### SUMMARY (pg)
+promotion procedure (kill to pg-2 writable): 1.7 s; kill to first acknowledged write: 2.7 s (excludes failure DETECTION; the played controller acts at once)
+unplanned loss: w1 was told 974 ids were committed, 0 of them absent on the new primary (async replication, the unreplicated tail)
+pg-0 (old primary) back as a standby of pg-2.pg-pods.demo.svc.slice.local: 88.6 s after the node was started (pg_rewind in the entrypoint)
+planned switchover dc-b to dc-a: write outage (old primary stopped to new primary writable) 0.8 s
+planned switchover: w2 was told 6063 ids were committed, 0 absent on the new primary (expected 0)
+all four pods hold identical data (count + md5 of ids): YES

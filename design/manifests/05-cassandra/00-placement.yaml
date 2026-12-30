@@ -1,0 +1,29 @@
+# Hub cluster. ONE Cassandra ring with two data centers (Cassandra's own meaning of the
+# word), three nodes each: pods 0-2 in dc-a ("dca"), pods 3-5 in dc-b ("dcb"). dc-w is
+# the third vote for the failover controller only. The ring itself needs no third vote:
+# each DC keeps serving at LOCAL_QUORUM when the other is gone.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PlacementPolicy
+metadata:
+  name: cassandra
+spec:
+  clusterSpreadConstraint:
+    distributionRules:
+      - clusterName: dc-a
+        role: Member
+        replicaIndices: [0, 1, 2]
+      - clusterName: dc-b
+        role: Member
+        replicaIndices: [3, 4, 5]
+      - clusterName: dc-w
+        role: Arbiter
+    failoverPolicy:
+      mode: TwoDC
+      initialActiveDC: dc-a
+      failoverGroupRef:
+        name: cassandra
+---
+apiVersion: apps.k8s.appscode.com/v1
+kind: FailoverGroup
+metadata:
+  name: cassandra

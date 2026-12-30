@@ -1,0 +1,78 @@
+# Hub cluster.
+apiVersion: apps.k8s.appscode.com/v1
+kind: PetSet
+metadata:
+  name: mysql
+  namespace: demo
+spec:
+  distributed: true
+  replicas: 6
+  serviceName: mysql-pods
+  podManagementPolicy: Parallel
+  podPlacementPolicy:
+    name: mysql
+  selector:
+    matchLabels:
+      app: mysql
+  template:
+    metadata:
+      labels:
+        app: mysql
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: mysql
+          image: mysql:8.4
+          command: ["bash", "/scripts/mysql-entry.sh"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-auth
+                  key: MYSQL_ROOT_PASSWORD
+            - name: MYSQL_ROOT_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-auth
+                  key: MYSQL_ROOT_HOST
+          ports:
+            - name: mysql
+              containerPort: 3306
+            - name: gr
+              containerPort: 33061
+          readinessProbe:
+            exec:
+              command: ["bash", "-c", "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -h127.0.0.1 -Nse \"select member_state from performance_schema.replication_group_members where member_id=@@server_uuid\" 2>/dev/null | grep -q ONLINE"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: scripts
+              mountPath: /scripts
+            - name: conf
+              mountPath: /etc/mysql-dcdr
+            - name: active
+              mountPath: /etc/mysql-active
+      volumes:
+        - name: scripts
+          configMap:
+            name: mysql-scripts
+            defaultMode: 0755
+        - name: conf
+          configMap:
+            name: mysql-conf
+        - name: active
+          configMap:
+            name: mysql-active
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi

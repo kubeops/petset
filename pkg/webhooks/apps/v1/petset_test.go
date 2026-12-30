@@ -68,3 +68,38 @@ func TestValidateUpdateWithMissingPlacementPolicy(t *testing.T) {
 		t.Errorf("updating a live PetSet with a missing PlacementPolicy: got %v, want NotFound", err)
 	}
 }
+
+// A PlacementPolicy with a failoverPolicy is a DC/DR deployment; OrderedReady there is
+// advised against (see dcdrWarnings), never rejected.
+func TestOrderedReadyOnDCDRDrawsAWarning(t *testing.T) {
+	pp := &api.PlacementPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "pg"},
+		Spec: api.PlacementPolicySpec{ClusterSpreadConstraint: &api.ClusterSpreadConstraint{
+			DistributionRules: []api.DistributionRule{
+				{ClusterName: "dc-a", Role: api.DCRoleMember, ReplicaIndices: []int32{0}},
+				{ClusterName: "dc-b", Role: api.DCRoleMember, ReplicaIndices: []int32{1}},
+				{ClusterName: "dc-w", Role: api.DCRoleArbiter},
+			},
+			FailoverPolicy: &api.FailoverPolicy{Mode: api.FailoverModeTwoDC},
+		}},
+	}
+	w := &PetSetCustomWebhook{DefaultClient: designPPClient{pps: map[string]*api.PlacementPolicy{"pg": pp}}}
+	ps := distributedPetSet(false)
+	ps.Spec.Replicas = ptr.To[int32](2)
+	ps.Spec.PodPlacementPolicy = &core.LocalObjectReference{Name: "pg"}
+
+	warns, err := w.ValidateCreate(context.TODO(), ps)
+	if err != nil || len(warns) != 1 {
+		t.Fatalf("OrderedReady (the default) on a failoverPolicy: got warnings %v, err %v; want one warning and no error", warns, err)
+	}
+	ps.Spec.PodManagementPolicy = "Parallel"
+	if warns, err = w.ValidateCreate(context.TODO(), ps); err != nil || len(warns) != 0 {
+		t.Fatalf("Parallel: got warnings %v, err %v; want none", warns, err)
+	}
+	// a policy without a failoverPolicy is not DC/DR: no advice
+	pp.Spec.ClusterSpreadConstraint.FailoverPolicy = nil
+	ps.Spec.PodManagementPolicy = "OrderedReady"
+	if warns, err = w.ValidateCreate(context.TODO(), ps); err != nil || len(warns) != 0 {
+		t.Fatalf("no failoverPolicy: got warnings %v, err %v; want none", warns, err)
+	}
+}
