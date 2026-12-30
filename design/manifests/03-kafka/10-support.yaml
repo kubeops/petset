@@ -85,6 +85,8 @@ data:
     ME=$HOSTNAME
     DOM=kafka-pods.${POD_NAMESPACE}.svc.slice.local
     read -r MYDC < <(awk -v p="$ME" '$1==p{print $2}' /etc/kafka-dcdr/mm2)
+    # the DC names this design knows: a marker that is not one of them is not a decision
+    KNOWN=" $(awk '{print $2}' /etc/kafka-dcdr/mm2 | tr '\n' ' ')"
     if [ "$MYDC" = dc-a ]; then SRC=dcb; DST=dca; else SRC=dca; DST=dcb; fi
     boot() { awk -v d="$1" -v dom="$DOM" '$2==d{printf "%s%s.%s:9092", s, $1, dom; s=","}' /etc/kafka-dcdr/topology; }
     cat >/tmp/mm2.properties <<EOT
@@ -117,19 +119,43 @@ data:
     # stayed empty while the source held 3111 records).
     $SRC.consumer.auto.offset.reset = latest
     tasks.max = 6
+    # Exactly-once source support (KIP-618, MirrorSourceConnector since 3.5): the copied records and the source
+    # offsets that say how far they got are committed in ONE transaction on the target, so a restart, even a
+    # SIGKILL, resumes at the record after the last copied one. Without it a mirror killed before its periodic
+    # offset flush copies the tail again (measured: 9000 records became 20092 on the target after three kills).
+    # It needs the internal REST server (one worker still forwards zombie fencing to the leader) and a source
+    # consumer that reads only committed records. Transactions are on the TARGET cluster (the broker settings
+    # transaction.state.log.* of kafka-entry.sh already allow it); the source cluster needs none.
+    $DST.exactly.once.source.support = enabled
+    dedicated.mode.enable.internal.rest = true
+    $SRC.consumer.isolation.level = read_committed
     EOT
     export KAFKA_HEAP_OPTS="-Xms256m -Xmx256m"
     PID=
+    stop_mirror() {
+      if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo "mm2: $1, stopping mirror"; kill "$PID"; wait "$PID"; fi
+      PID=
+    }
     while true; do
       ACTIVE=$(tr -d '[:space:]' </etc/kafka-active/active-dc 2>/dev/null)
-      if [ "$ACTIVE" = "$MYDC" ]; then
-        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then echo "mm2: $MYDC is active, stopping mirror"; kill "$PID"; wait "$PID"; PID=; fi
+      # A mirror starts only on a positive reading: the marker names a known DC and it is not this one.
+      # An unreadable or empty marker (a ConfigMap not yet mounted, a half-written value) used to differ
+      # from $MYDC and so started a mirror; a mirror into an active cluster is a second writer. Unknown
+      # means no mirror, and a running one is stopped: fail closed.
+      if [ -z "$ACTIVE" ] || [[ "$KNOWN" != *" $ACTIVE "* ]]; then
+        stop_mirror "the active-DC marker is unreadable or unknown ('$ACTIVE')"
+      elif [ "$ACTIVE" = "$MYDC" ]; then
+        stop_mirror "$MYDC is active"
       elif [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
         # decided at each launch, so a backfill key that appears while the pod idles is honored
         RESET=latest; [ -s /etc/kafka-active/backfill ] && RESET=earliest
         sed -i "s/^\\(.*consumer.auto.offset.reset = \\).*/\\1$RESET/" /tmp/mm2.properties
         echo "mm2: $MYDC is passive, mirroring $SRC -> $DST (offset reset $RESET)"
-        /opt/kafka/bin/connect-mirror-maker.sh /tmp/mm2.properties & PID=$!
+        # --clusters $DST: only the herder whose TARGET is this DC. Without it MirrorMaker also builds the
+        # reverse herder (heartbeats are on by default), which joins the Connect group of the OTHER DC's
+        # flow on the other cluster and runs that flow's stored config as a second, rogue mirror.
+        # The properties file goes FIRST: --clusters takes one or more values and would swallow it.
+        /opt/kafka/bin/connect-mirror-maker.sh /tmp/mm2.properties --clusters "$DST" & PID=$!
       fi
       sleep 3
     done

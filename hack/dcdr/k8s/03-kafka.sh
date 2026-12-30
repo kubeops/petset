@@ -23,6 +23,7 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/klib.sh"
 k_init kafka 03-kafka
 played "the failover controller: the active-DC marker writes, moving the clients to the surviving cluster, the stale-topic deletion and the MirrorMaker 2 offsets-topic reset of the document (the operator steps)"
+played "the order of the two markers of a planned switchover (the old mirror is told to stop and the controller waits until the pod says it stopped, then the new mirror is started); a real controller reads the pod state"
 played "the cross-cluster pod network (static routes between the kind node containers) and the cross-cluster DNS (one dnsmasq); production uses a slice or mesh"
 played "the third location dc-w is the hub cluster itself and holds no pod here; the failover controller's Lease and its etcd third vote were not run"
 played "the clients: producer, consumer and topic tools run inside a Kafka pod and record only what Kafka acknowledged"
@@ -45,6 +46,14 @@ dump() { # <pod> <bootstrap> <file>: every value in topic orders (from the begin
     kc "$1" kafka-console-consumer.sh --bootstrap-server "$2" --topic orders --from-beginning --timeout-ms 20000 --property print.value=true 2>/dev/null | sort >"$3"
 }
 endoffsets() { kc "$1" kafka-get-offsets.sh --bootstrap-server "$2" --topic orders --time latest 2>/dev/null | awk -F: '{s+=$3} END{print s+0}'; }
+poff() { kc "$1" kafka-get-offsets.sh --bootstrap-server "$2" --topic orders --time latest 2>/dev/null | awk -F: '{print $2":"$3}' | sort -t: -k1n; } # partition:end offset
+# herders <pod>: the herders of the pod's CURRENT mirror process (the lines since its last launch)
+herders() { plogs "$1" | awk '/^mm2: .* is passive/{n=0; l=""} /creating herder for/{n++; l=l" "$NF} END{print n l}'; }
+# canary_round <n>: write 36 keyed canaries (one value prefix per round) into orders on cluster A through the
+# surviving client path; prints nothing, returns 0 when every partition of A received at least one
+canary_round() {
+    px kafka-0 bash -c "for i in \$(seq 0 35); do echo k\$i:c$1.\$i; done | $KB/kafka-console-producer.sh --bootstrap-server $BA --topic orders --producer-property acks=all --property parse.key=true --property key.separator=:" >/dev/null 2>&1
+}
 brokers() { kc "$1" kafka-broker-api-versions.sh --bootstrap-server "$2" 2>/dev/null | grep -c "^kafka-.*id:"; }
 
 log "deploy: 6 brokers (two KRaft clusters) + 2 MirrorMaker 2 pods from design/manifests/03-kafka"
@@ -65,6 +74,9 @@ check "boot: each cluster has three brokers" "$(brokers kafka-0 $BA)$(brokers ka
 kc kafka-0 kafka-topics.sh --bootstrap-server $BA --create --topic orders --partitions 6 --replication-factor 3 --config min.insync.replicas=2 2>&1 | tail -1
 sleep 30
 say "mm2-1 (dc-b, passive) log: $(plogs mm2-1 | grep -E 'mm2:' | tail -1)"
+# the launch is restricted to the pod's own target cluster (--clusters): without it MirrorMaker also builds the
+# reverse herder, which joins the Connect group of the other DC's flow and can run its stored config as a rogue mirror
+check "mm2-1 runs exactly one herder, the flow it owns (dca->dcb)" "$(herders mm2-1)" "1 dca->dcb"
 say "topics on B after mirroring starts: $(kc kafka-3 kafka-topics.sh --bootstrap-server $BB --list 2>/dev/null | tr '\n' ' ')"
 
 log "steady state: producer p1 (acks=all, 50/s) and consumer group g1 on cluster A"
@@ -151,7 +163,7 @@ check_le "rebuild: mirroring created no record (B holds no more than the produce
 check "rebuild: cluster A is an identical copy of B" "$(comm -3 "$OUT/A.values" "$OUT/B.values" | wc -l)" 0
 result "after rebuild, cluster A is a copy of B: $([ "$(comm -3 "$OUT/A.values" "$OUT/B.values" | wc -l)" = 0 ] && echo identical || echo DIFFERENT)"
 
-log "FAILBACK: planned switchover to dc-a: drain, wait for lag 0, reset MM2 state of the reverse direction, flip"
+log "FAILBACK: planned switchover to dc-a: drain, wait for lag 0, reset MM2 state of the reverse direction, stop the old mirror, start the new one"
 stopstream p2
 sleep 3
 for i in $(seq 1 60); do
@@ -161,40 +173,74 @@ done
 say "end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB)"
 T3=$(now)
 kc kafka-3 kafka-topics.sh --bootstrap-server $BB --delete --topic mm2-offsets.dca.internal 2>&1 | tail -1
+# Order matters with IdentityReplicationPolicy: both directions alive at once is a loop. The played controller
+# therefore flips the marker of the DC that STOPS mirroring first, waits until that mirror is really gone, and
+# only then lets the other one start (no fixed sleep: the wait ends when the pod says so).
+M1=$(plogs mm2-1 | grep -c '^mm2: .* is passive')
 set_marker a dc-a
+check_ok "failback: mm2-0 stopped its B to A mirror before mm2-1 was told to start" until_ok 300 bash -c "kubectl --context $(pctx mm2-0) -n demo logs mm2-0 2>&1 | grep -q 'mm2: dc-a is active, stopping mirror'"
 set_marker b dc-a
-sleep 70
-# Producers may resume only once mm2-1 is mirroring A to B again: with offset reset "latest" a record
-# written to A before the mirror starts reading is never copied (a run with a slow mm2-1 lost 258 of 3000).
-# The heartbeat topic that MM2 mirrors (dca.heartbeats on B) advancing is the evidence that it runs.
-HB() { kc kafka-3 kafka-get-offsets.sh --bootstrap-server "$BB" --topic dca.heartbeats --time latest 2>/dev/null | awk -F: '{s+=$3} END{print s+0}'; }
-for i in $(seq 1 30); do
-    h0=$(HB)
-    sleep 8
-    [ "$(HB)" -gt "$h0" ] && break
+check_ok "failback: mm2-1 relaunched its A to B mirror" until_ok 300 bash -c "[ \$(kubectl --context $(pctx mm2-1) -n demo logs mm2-1 2>&1 | grep -c '^mm2: .* is passive') -gt $M1 ]"
+say "mm2-1 relaunched after $(elapsed $T3 $(now)) s; its herders: $(herders mm2-1)"
+check "failback: the relaunched mm2-1 runs exactly one herder, dca->dcb" "$(herders mm2-1)" "1 dca->dcb"
+# Producers may resume only once mm2-1 is READING: with offset reset "latest" a record written to A before a
+# task reads its partition is never copied (a run with a slow mm2-1 lost 258 of 3000). The earlier gate, the
+# mirrored heartbeat topic advancing on B, only advanced because of the reverse herder that --clusters removed
+# and said nothing about the orders partitions. This gate is a canary: rounds of keyed records into orders on A
+# until one round reaches B completely, on every partition. Canaries written before the tasks read are lost by
+# design and are the price of the proof; they are excluded from the final data comparison below, and the proving
+# round is asserted on both clusters.
+CAN=0
+CANOK=
+for CAN in $(seq 1 40); do
+    A0=$(poff kafka-0 $BA)
+    B0=$(poff kafka-3 $BB)
+    canary_round $CAN
+    A1=$(poff kafka-0 $BA)
+    for w in $(seq 1 5); do
+        sleep 4
+        B1=$(poff kafka-3 $BB)
+        # every partition: the growth of B equals the growth of A (a partition that grew on A and not on B is not read yet)
+        if python3 -I -c '
+import sys
+def m(s): return {int(a): int(b) for a, b in (l.split(":") for l in s.split())}
+a0, a1, b0, b1 = (m(x) for x in sys.argv[1:5])
+ok = len(a1) == 6 and all(a1[p] > a0.get(p, 0) and b1.get(p, 0) - b0.get(p, 0) == a1[p] - a0.get(p, 0) for p in a1)
+sys.exit(0 if ok else 1)' "$A0" "$A1" "$B0" "$B1"; then CANOK=$CAN; break 2; fi
+    done
 done
-check "failback: the mirror A to B is running before producers resume (heartbeats advance on B)" "$([ "$(HB)" -gt "$h0" ] && echo yes || echo no)" yes
+say "readiness canary: round $CANOK of $CAN reached cluster B on all 6 partitions after $(elapsed $T3 $(now)) s"
+check_ok "failback: the orders mirror A to B is running before producers resume (a canary round reached B on every partition)" test -n "$CANOK"
+LOSTC=$(($(endoffsets kafka-0 $BA) - $(endoffsets kafka-3 $BB)))
+say "canaries written before the mirror read their partitions (lost by design): $LOSTC"
 producer p3 kafka-0 "$BA" 3 3000
 until_ok 90 bash -c "grep -q producer_send_success $OUT/p3.out"
 T4=$(now)
 check_ok "failback: cluster A acknowledged a write after the switchover" grep -q producer_send_success "$OUT/p3.out"
-result "planned switchover to dc-a: producers stopped to first acknowledged write on A $(elapsed $T3 $T4) s (includes a fixed 70 s wait for the markers to reach the pods and mm2-1 to restart)"
+result "planned switchover to dc-a: producers stopped to first acknowledged write on A $(elapsed $T3 $T4) s (the old mirror stopped, the new one started and a canary round was copied before the writes resumed; no fixed wait)"
 T5=$(now)
 for i in $(seq 1 90); do
-    [ "$(endoffsets kafka-0 $BA)" = "$(endoffsets kafka-3 $BB)" ] && break
+    [ $(($(endoffsets kafka-0 $BA) - $(endoffsets kafka-3 $BB))) = "$LOSTC" ] && break
     sleep 4
 done
-result "mirror A to B caught up $(elapsed $T4 $(now)) s after the first write on A (end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB))"
+result "mirror A to B caught up $(elapsed $T4 $(now)) s after the first write on A (end offsets A=$(endoffsets kafka-0 $BA) B=$(endoffsets kafka-3 $BB), difference $LOSTC = the canaries lost before the mirror read)"
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"
 acked p3 >"$OUT/p3.acked"
+# the readiness canaries are test infrastructure, not business records: the ones written before the mirror read
+# their partition are lost by design. The proving round must be on both clusters, whole; everything else is
+# compared with the canaries removed.
+check "failback: the proving canary round (36 records) is on A and on B" "$(grep -c "^c$CANOK\\." "$OUT/A.values")/$(grep -c "^c$CANOK\\." "$OUT/B.values")" 36/36
+grep -v '^c[0-9]*\.' "$OUT/A.values" >"$OUT/A.rec"
+grep -v '^c[0-9]*\.' "$OUT/B.values" >"$OUT/B.rec"
 say "p3 acknowledged $(wc -l <"$OUT/p3.acked"); on A: $(grep -c '^3\.' "$OUT/A.values"), on B: $(grep -c '^3\.' "$OUT/B.values")"
-check "final: no record of A is missing on B" "$(comm -23 <(sort -u "$OUT/A.values") <(sort -u "$OUT/B.values") | wc -l)" 0
-check "final: no record of B is missing on A" "$(comm -13 <(sort -u "$OUT/A.values") <(sort -u "$OUT/B.values") | wc -l)" 0
-# MM2 and the producer are at-least-once: a mirror restart (every marker change restarts it) can copy the
-# uncommitted tail again. One run of five showed 1 duplicated record on both sides (value 2.463, acknowledged once
-# by its producer). The bound is one MM2 offset-commit interval of the 50/s producers (10 s, 500 records).
-check_le "final: duplicated records on A and B stay within one MM2 offset-commit interval (at-least-once; none is lost)" "$(($(sort "$OUT/A.values" | uniq -d | wc -l) + $(sort "$OUT/B.values" | uniq -d | wc -l)))" 500
-check "failback: every record p3 was told was acknowledged is on A and on B" "$(comm -23 "$OUT/p3.acked" <(sort -u "$OUT/A.values") | wc -l)$(comm -23 "$OUT/p3.acked" <(sort -u "$OUT/B.values") | wc -l)" 00
-result "final: A has $(wc -l <"$OUT/A.values") records ($(sort "$OUT/A.values" | uniq -d | wc -l) duplicates), B has $(wc -l <"$OUT/B.values") ($(sort "$OUT/B.values" | uniq -d | wc -l) duplicates); records on A not on B: $(comm -23 <(sort -u "$OUT/A.values") <(sort -u "$OUT/B.values") | wc -l), on B not on A: $(comm -13 <(sort -u "$OUT/A.values") <(sort -u "$OUT/B.values") | wc -l)"
+check "final: no record of A is missing on B" "$(comm -23 <(sort -u "$OUT/A.rec") <(sort -u "$OUT/B.rec") | wc -l)" 0
+check "final: no record of B is missing on A" "$(comm -13 <(sort -u "$OUT/A.rec") <(sort -u "$OUT/B.rec") | wc -l)" 0
+# MM2 runs with exactly-once source support (records and source offsets in one transaction on the target) and a
+# read_committed source consumer, so a mirror restart, which every marker change causes, copies nothing twice.
+# Before it, one run of five ended with value 2.463 on both clusters twice and a fault-injected SIGKILL of the
+# mirror tripled the target. The producers are acknowledged once per value, so any repeat is a mirror duplicate.
+check "final: no duplicated record on A or B (exactly-once mirroring)" "$(($(sort "$OUT/A.rec" | uniq -d | wc -l) + $(sort "$OUT/B.rec" | uniq -d | wc -l)))" 0
+check "failback: every record p3 was told was acknowledged is on A and on B" "$(comm -23 "$OUT/p3.acked" <(sort -u "$OUT/A.rec") | wc -l)$(comm -23 "$OUT/p3.acked" <(sort -u "$OUT/B.rec") | wc -l)" 00
+result "final: A has $(wc -l <"$OUT/A.rec") records ($(sort "$OUT/A.rec" | uniq -d | wc -l) duplicates), B has $(wc -l <"$OUT/B.rec") ($(sort "$OUT/B.rec" | uniq -d | wc -l) duplicates); records on A not on B: $(comm -23 <(sort -u "$OUT/A.rec") <(sort -u "$OUT/B.rec") | wc -l), on B not on A: $(comm -13 <(sort -u "$OUT/A.rec") <(sort -u "$OUT/B.rec") | wc -l)"
 summary

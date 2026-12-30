@@ -119,6 +119,13 @@ preflight() {
         echo "hack/dcdr/k8s/klib-selftest.sh failed: the assertion helpers are broken" >&2
         exit 1
     }
+    # the MirrorMaker 2 launcher of the kafka case must refuse an empty marker and restrict itself to its own target cluster
+    if [[ " ${RUN[*]} " == *" kafka "* ]]; then
+        "$ROOT/hack/dcdr/k8s/mm2-entry-selftest.sh" >/dev/null || {
+            echo "hack/dcdr/k8s/mm2-entry-selftest.sh failed: the mm2 launcher of design/manifests/03-kafka is broken" >&2
+            exit 1
+        }
+    fi
     local mem_kb free_gb
     mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
     if ((mem_kb < 12 * 1024 * 1024)) && [[ -z ${E2E_ALLOW_SMALL:-} ]]; then
