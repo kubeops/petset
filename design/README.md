@@ -105,6 +105,10 @@ provide either.
 where three kind clusters would not start. It is **not** the test and its numbers are not used here. To repeat the
 real runs: `hack/dcdr/setup.sh`, then `hack/dcdr/k8s/run-all.sh` (about two hours, memory for three kind clusters).
 
+The same tests with assertions run from one command, `hack/e2e-arch.sh postgresql|mysql|kafka|mongodb|cassandra|all`,
+and from the manually triggered workflow `.github/workflows/e2e-arch.yml` (a choice input, or `all` as a matrix). See
+`hack/dcdr/README.md`.
+
 The manifests are checked by `TestDesignManifests` and `TestDesignDocsEmbedTheManifests`
 (`pkg/webhooks/apps/v1/design_manifests_test.go`): strict decoding, the PetSet through the real webhook defaulting and
 validation, every mounted ConfigMap and Secret present, `Parallel`, and the documents embed the manifests verbatim.

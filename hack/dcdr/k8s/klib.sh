@@ -15,8 +15,8 @@
 # limitations under the License.
 
 # Helpers for the real-cluster DC/DR tests (hack/dcdr/k8s/NN-name.sh). Source it; it sets no
-# shell options. Needs the test bed from ../setup.sh: kind clusters petset-hub, petset-dc-a,
-# petset-dc-b (OCM Members dc-a, dc-b and dc-w, where dc-w is the hub cluster itself).
+# shell options. Needs the test bed from ../setup.sh: kind clusters <prefix>-hub, <prefix>-dc-a,
+# <prefix>-dc-b (OCM Members dc-a, dc-b and dc-w, where dc-w is the hub cluster itself).
 #
 # PLAYED here (a production site has real components for each, none of them PetSet's job):
 #   - the failover controller: set_marker writes the active-DC marker the way the controller's
@@ -33,9 +33,77 @@ result() {
     RES+=("$*")
     printf '  RESULT: %s\n' "$*"
 }
+# ---- assertions -------------------------------------------------------------------------------
+# The measurements above (result) are what the design documents quote. The checks below are what the
+# e2e entry point (hack/e2e-arch.sh) judges: summary exits non-zero when any check failed.
+CHECKS=()
+PLAYED=()
+NPASS=0
+NFAIL=0
+# played <text>: a component of a production site that the test plays itself (listed in the job summary)
+played() { PLAYED+=("$*"); }
+_record() { # <PASS|FAIL> <description> <detail>
+    CHECKS+=("$1|$2|$3")
+    if [[ $1 == PASS ]]; then NPASS=$((NPASS + 1)); else NFAIL=$((NFAIL + 1)); fi
+    printf '  CHECK %s: %s (%s)\n' "$1" "$2" "$3"
+}
+# check <description> <actual> <expected>
+check() {
+    if [[ $2 == "$3" ]]; then _record PASS "$1" "$2"; else _record FAIL "$1" "got '$2', want '$3'"; fi
+}
+# check_le <description> <actual> <max>: an integer bound (an empty or non-numeric actual fails: absent is not zero)
+check_le() {
+    if [[ $2 =~ ^[0-9]+$ ]] && (($2 <= $3)); then _record PASS "$1" "$2 <= $3"; else _record FAIL "$1" "got '$2', want an integer <= $3"; fi
+}
+# check_ge <description> <actual> <min>
+check_ge() {
+    if [[ $2 =~ ^[0-9]+$ ]] && (($2 >= $3)); then _record PASS "$1" "$2 >= $3"; else _record FAIL "$1" "got '$2', want an integer >= $3"; fi
+}
+# check_ok <description> <cmd...>: passes when the command succeeds
+check_ok() {
+    local d=$1
+    shift
+    if "$@" >/dev/null 2>&1; then _record PASS "$d" ok; else _record FAIL "$d" "command failed: $*"; fi
+}
+# die <message>: a precondition of the whole case failed; record it and stop
+die() {
+    echo "FATAL: $*"
+    _record FAIL "$*" fatal
+    summary
+}
+# TAIL_ALLOW: the most acknowledged writes an asynchronous design may lose on an unplanned loss and
+# still be within what its document states (the un-replicated tail). 100 is two seconds of the 50/s
+# writers: the lag was measured at zero on this link, so the allowance only covers the instant of the kill.
+TAIL_ALLOW=${TAIL_ALLOW:-100}
+# expect_pods <a|b|w> <pod...>: the pods of the namespace on that Member are exactly these (placement by
+# ordinal, checked both ways: every listed pod is there, and no other pod is)
+expect_pods() {
+    local d=$1 got
+    shift
+    got=$(dck "$d" -n $NS get pods -o name 2>/dev/null | sed 's|^pod/||' | sort | tr '\n' ' ')
+    check "placement: dc-$d runs exactly [$*]" "${got% }" "$(printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//')"
+}
+# check_one <description> <count>: at most one writable primary (and at least one when the DC is up)
+check_one() { check "$1" "$2" 1; }
+
 summary() {
     printf '\n##### SUMMARY (%s)\n' "$APP"
     printf '%s\n' "${RES[@]}"
+    printf '\n##### CHECKS (%s): %s passed, %s failed\n' "$APP" "$NPASS" "$NFAIL"
+    local c
+    for c in "${CHECKS[@]}"; do printf '%s\n' "${c//|/ | }"; done
+    {
+        printf '### %s: %s\n\n' "$APP" "$([[ $NFAIL == 0 && $NPASS -gt 0 ]] && echo PASS || echo FAIL)"
+        printf 'Checks: %s passed, %s failed.\n\n| result | check | detail |\n|---|---|---|\n' "$NPASS" "$NFAIL"
+        for c in "${CHECKS[@]}"; do printf '| %s | %s | %s |\n' "${c%%|*}" "$(cut -d'|' -f2 <<<"$c")" "$(cut -d'|' -f3- <<<"$c")"; done
+        printf '\nPlayed by the test (real in production, not PetSet'"'"'s job):\n\n'
+        for c in "${PLAYED[@]}"; do printf -- '- %s\n' "$c"; done
+        printf '\nMeasurements (one run, the shape and not a distribution):\n\n'
+        for c in "${RES[@]}"; do printf -- '- %s\n' "$c"; done
+    } >"$DCDR_STATE/summary-$APP.md"
+    # a case with no check at all is not a pass: absent is not zero
+    [[ $NFAIL == 0 && $NPASS -gt 0 ]] && exit 0
+    exit 1
 }
 now() { date +%s.%N; }
 elapsed() { python3 -I -c "print('%.1f' % ($2 - $1))"; }
@@ -62,7 +130,8 @@ k_init() {
 k_cleanup() {
     local p
     for p in "${BGPIDS[@]:-}"; do [[ -n $p ]] && kill "$p" 2>/dev/null; done
-    [[ -n ${KEEP:-} ]] || k_undeploy
+    # DCDR_NO_UNDEPLOY: the e2e entry point deletes the clusters itself and wants the pods still there to collect their logs
+    [[ -n ${KEEP:-} || -n ${DCDR_NO_UNDEPLOY:-} ]] || k_undeploy
 }
 bg() {
     "$@" &
@@ -99,7 +168,7 @@ pxc() {
 pk() {
     local pod=$1 ctx node cid
     ctx=$(pctx "$pod")
-    node=petset-${ctx#kind-petset-}-control-plane
+    node=${ctx#kind-}-control-plane
     cid=$(docker exec "$node" crictl ps -q --label io.kubernetes.pod.name="$pod" --label io.kubernetes.pod.namespace=$NS | head -1)
     [[ -n $cid ]] && docker exec "$node" crictl stop --timeout 0 "$cid" >/dev/null
 }
@@ -108,7 +177,7 @@ pk() {
 psig() {
     local pod=$1 ctx node cid pid
     ctx=$(pctx "$pod")
-    node=petset-${ctx#kind-petset-}-control-plane
+    node=${ctx#kind-}-control-plane
     cid=$(docker exec "$node" crictl ps -q --label io.kubernetes.pod.name="$pod" --label io.kubernetes.pod.namespace=$NS | head -1)
     pid=$(docker exec "$node" crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
     docker exec "$node" kill -"$2" "$pid"
@@ -139,9 +208,9 @@ deploy() {
     local d
     # the previous run's ManifestWorks (and with them the namespace) may still be deleting
     for d in a b w; do
-        wait_for 300 "no ManifestWork left for dc-$d" bash -c "[ -z \"\$(kubectl --context kind-petset-hub -n dc-$d get manifestwork -o name)\" ]"
+        wait_for 300 "no ManifestWork left for dc-$d" bash -c "[ -z \"\$(kubectl --context kind-$HUB -n dc-$d get manifestwork -o name)\" ]"
     done
-    for d in a b; do wait_for 300 "namespace gone on dc-$d" bash -c "! kubectl --context kind-petset-dc-$d get ns $NS"; done
+    for d in a b; do wait_for 300 "namespace gone on dc-$d" bash -c "! kubectl --context kind-$PREFIX-dc-$d get ns $NS"; done
     hubk create ns $NS --dry-run=client -o yaml | hubk apply -f - >/dev/null
     for d in "$@"; do
         mwork "$APP-support" "dc-$d" "$MD/10-support.yaml"
@@ -171,7 +240,7 @@ set_marker() {
 }
 
 # stop_dc / start_dc <a|b>: power off / on the whole Member cluster (its node container)
-stop_dc() { docker kill "petset-dc-$1-control-plane" >/dev/null; }
+stop_dc() { docker kill "$PREFIX-dc-$1-control-plane" >/dev/null; }
 routes() {
     local from to
     declare -A SUBNET=([$HUB]=10.241.0.0/16 [$DCA]=10.242.0.0/16 [$DCB]=10.243.0.0/16)
@@ -185,10 +254,10 @@ routes() {
     done
 }
 start_dc() {
-    docker start "petset-dc-$1-control-plane" >/dev/null
+    docker start "$PREFIX-dc-$1-control-plane" >/dev/null
     until_ok 240 dck "$1" get nodes || return 1
     routes
-    until_ok 240 bash -c "kubectl --context kind-petset-dc-$1 get nodes --no-headers | grep -q ' Ready'"
+    until_ok 240 bash -c "kubectl --context kind-$PREFIX-dc-$1 get nodes --no-headers | grep -q ' Ready'"
 }
 mc_available() { # <dc>: the hub's view of the ManagedCluster
     hubk get managedcluster "dc-$1" -o jsonpath='{.status.conditions[?(@.type=="ManagedClusterConditionAvailable")].status}'

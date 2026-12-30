@@ -14,11 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Builds the DC/DR test bed: three kind clusters (names prefixed petset-):
-#   petset-hub    OCM hub (cluster-manager) + the petset controller built from this tree.
+# Builds the DC/DR test bed: three kind clusters (names prefixed with $DCDR_PREFIX, default petset):
+#   <prefix>-hub    OCM hub (cluster-manager) + the petset controller built from this tree.
 #                 Also registered as Member dc-w (the third location) when WITNESS=1.
-#   petset-dc-a   Member dc-a   (klusterlet)
-#   petset-dc-b   Member dc-b   (klusterlet)
+#   <prefix>-dc-a   Member dc-a   (klusterlet)
+#   <prefix>-dc-b   Member dc-b   (klusterlet)
 #
 # REAL: kind, OCM (clusteradm, cluster-manager + klusterlets), the petset controller and
 # its webhooks (built from this tree), the work agents.
@@ -36,7 +36,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 if [[ ${1:-} == delete ]]; then
     for c in $HUB $DCA $DCB; do kind delete cluster --name "$c" || true; done
-    docker rm -f petset-slice-dns >/dev/null 2>&1 || true
+    docker rm -f "$DNS_NAME" >/dev/null 2>&1 || true
     rm -f "$DCDR_KUBECONFIG" 2>/dev/null || true
     exit 0
 fi
@@ -73,15 +73,15 @@ done
 
 log "slice DNS container (played)"
 if ! docker image inspect petset-slice-dns:test >/dev/null 2>&1; then
-    printf 'FROM alpine:3\nRUN apk add --no-cache dnsmasq\n' | docker build -q -t petset-slice-dns:test -
+    printf 'FROM alpine:3.22\nRUN apk add --no-cache dnsmasq\n' | docker build -q -t petset-slice-dns:test -
 fi
-if ! docker inspect petset-slice-dns >/dev/null 2>&1; then
+if ! docker inspect "$DNS_NAME" >/dev/null 2>&1; then
     : >"$DCDR_STATE/dns-hosts"
-    docker run -d --name petset-slice-dns --network kind --restart unless-stopped \
+    docker run -d --name "$DNS_NAME" --network kind --restart unless-stopped \
         -v "$DCDR_STATE/dns-hosts:/dns-hosts" petset-slice-dns:test \
         dnsmasq -k --no-resolv --no-hosts --addn-hosts=/dns-hosts --local=/slice.local/ --log-facility=-
 fi
-DNS_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' petset-slice-dns)
+DNS_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$DNS_NAME")
 echo "$DNS_IP" >"$DCDR_STATE/dns-ip"
 for c in $HUB $DCA $DCB; do
     kubectl --context "kind-$c" -n kube-system get cm coredns -o json | python3 -I -c '
@@ -100,7 +100,7 @@ done
 
 log "OCM hub on $HUB"
 if ! hubk get crd managedclusters.cluster.open-cluster-management.io >/dev/null 2>&1; then
-    clusteradm init --context "kind-$HUB" --wait 2>&1 | tail -3
+    clusteradm init --context "kind-$HUB" --bundle-version "$OCM_BUNDLE_VERSION" --wait 2>&1 | tail -3
 fi
 JOIN=$(clusteradm get token --context "kind-$HUB" | grep -o 'clusteradm join.*' | head -1)
 TOKEN=$(echo "$JOIN" | sed -E 's/.*--hub-token ([^ ]+).*/\1/')
@@ -109,7 +109,7 @@ APISERVER=$(echo "$JOIN" | sed -E 's/.*--hub-apiserver ([^ ]+).*/\1/')
 join() { # kind-cluster mc-name
     if hubk get managedcluster "$2" >/dev/null 2>&1; then return; fi
     clusteradm join --context "kind-$1" --hub-token "$TOKEN" --hub-apiserver "$APISERVER" \
-        --cluster-name "$2" --force-internal-endpoint-lookup --wait 2>&1 | tail -2 || true
+        --cluster-name "$2" --bundle-version "$OCM_BUNDLE_VERSION" --force-internal-endpoint-lookup --wait 2>&1 | tail -2 || true
 }
 log "join Members"
 join $DCA $MC_A &

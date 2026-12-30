@@ -39,3 +39,46 @@ Each script deploys the design's manifests, writes data with a client that recor
 committed, powers off a whole Member (`docker kill` of its node container), recovers, fails back, and compares
 acknowledged writes with what survived. `KEEP=1` keeps the deployment for inspection. The logs of the runs behind
 the documents are in `results/`. `klib.sh` says which parts are played.
+
+## The e2e entry point (`hack/e2e-arch.sh`, `.github/workflows/e2e-arch.yml`)
+
+The same five tests with **assertions**, runnable as one command locally and as a manually triggered GitHub workflow.
+
+```
+hack/e2e-arch.sh postgresql|mysql|kafka|mongodb|cassandra|all
+KEEP=1 hack/e2e-arch.sh kafka          # leave the clusters up for inspection
+```
+
+For each case it builds a fresh test bed (`setup.sh`, clusters `petset-e2e-hub`, `petset-e2e-dc-a`, `petset-e2e-dc-b`,
+the petset controller built from the checkout), runs `k8s/NN-name.sh`, collects diagnostics on failure, and always
+deletes the clusters. `all` runs the five one after another with a fresh bed each (measured on a 12 vCPU host with cached images: PostgreSQL 6.6,
+MySQL 9.7, Kafka 17, MongoDB 8, Cassandra 16 minutes, about 58 minutes in all). Nothing outside the
+`petset-e2e-*` clusters and the `petset-e2e-slice-dns` container is touched, and `DCDR_PREFIX` keeps the manual bed
+(`petset-hub` and friends) apart.
+
+The scripts in `k8s/` print what they measured (`result`, quoted by the design documents) and now also record
+**checks** (`check`, `check_le`, `check_ok`, `expect_pods` in `k8s/klib.sh`); the process exits non-zero when any check
+failed, or when none ran. What is asserted, per case:
+
+- placement by ordinal: each Member runs exactly the pods its PlacementPolicy names, and no other pod of the namespace;
+- replication working: the other data center holds what the primary acknowledged;
+- loss of a whole data center (`docker kill` of its node): the survivors take over, the first write is acknowledged, and
+  the acknowledged writes lost stay within what the document states (the un-replicated tail for the asynchronous
+  designs, measured lag plus `TAIL_ALLOW`, default 100 writes, two seconds of the 50/s writers; none for MongoDB
+  `w:majority` and Cassandra `EACH_QUORUM`; none on a planned switchover);
+- no second writable primary at every checkpoint where the design claims one (PostgreSQL, MySQL, MongoDB), and for Kafka
+  that a returning cluster with a stale marker does not mirror its stranded tail into the live one;
+- failback, and identical data on every member at the end.
+
+What is **played** is printed at the top of every case and repeated in the job summary: the failover controller, the
+database operator or agent steps the document assigns to one, the cross-cluster pod network and DNS, the client, and the
+third location (the hub cluster is `dc-w`). **Not asserted**, because the designs say they do not hold: a stale marker is
+not a fence (MySQL accepts divergent writes on a returning DC until the Lease agent, which is not run here, fences it),
+non-zero loss under a lagging link, and partitions.
+
+Needs: docker, kind v0.33.0, kubectl, clusteradm v1.4.0 (`DCDR_TOOLS` or `PATH`), go, python3 with PyYAML, openssl,
+`fs.inotify.max_user_instances` >= 512, `fs.inotify.max_user_watches` >= 65536, 12 GiB of memory and 15 GiB of free disk
+(the script checks and says what is missing). The workflow pins kind, kubectl (sha256), clusteradm (sha256), the kind node
+image (`setup.sh`), the OCM bundle (1.4.0) and the database images (the manifests); on a GitHub hosted `ubuntu-24.04`
+runner (4 vCPU, 16 GiB) it frees disk space and raises the inotify limits first. A private repository's runner (2 vCPU,
+8 GiB) is too small and the script refuses to start there.

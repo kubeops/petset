@@ -1,0 +1,140 @@
+name: e2e-arch
+
+# Manual only. Runs hack/e2e-arch.sh: a DC/DR reference architecture of design/ on three real
+# kind clusters with real OCM and the petset controller built from the checkout, asserting
+# placement by ordinal, replication, planned switchover, loss of a whole data center, no second
+# writable primary and failback. Kept out of ci.yml so the CI job list stays unchanged.
+#
+# Pick one architecture, or "all" for a matrix with one job (one runner) per architecture.
+# One failing architecture does not stop the others (fail-fast is off). The job summary of
+# each case lists the checks and what the test played instead of a production component.
+# Usage and limits: design/README.md and hack/dcdr/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Architecture to run (all runs the five as a matrix, one job each)
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - postgresql
+          - mysql
+          - kafka
+          - mongodb
+          - cassandra
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cases: ${{ steps.plan.outputs.cases }}
+    steps:
+      - id: plan
+        env:
+          ARCH: ${{ inputs.architecture }}
+        run: |
+          if [ "$ARCH" = all ]; then
+            echo 'cases=["postgresql","mysql","kafka","mongodb","cassandra"]' >>"$GITHUB_OUTPUT"
+          else
+            printf 'cases=["%s"]\n' "$ARCH" >>"$GITHUB_OUTPUT"
+          fi
+
+  e2e:
+    name: ${{ matrix.case }}
+    needs: plan
+    # A public ubuntu-24.04 runner: 4 vCPU, 16 GiB RAM, 14 GiB SSD (plus the free space on /). One
+    # case needs three kind nodes, OCM, the petset controller and the database pods. Measured on a
+    # 12 vCPU host, memory above idle at peak: 2.8 GiB PostgreSQL, 3.9 MongoDB, 6.3 Kafka, 6.5 MySQL,
+    # 7.5 Cassandra (the job summary prints the peak of each run); disk 6.5 to 9.5 GiB.
+    # A private repository's runner (2 vCPU, 8 GiB) is too small: the script refuses to start.
+    runs-on: ubuntu-24.04
+    # Measured on a 12 vCPU host with the images already cached: setup 1.5 to 2 minutes, a whole
+    # case 7 (PostgreSQL), 8 (MongoDB), 10 (MySQL), 16 (Cassandra, six nodes that bootstrap one at
+    # a time) and 17 minutes (Kafka, which waits for MirrorMaker). A 4 vCPU runner is allowed to be
+    # three times slower and to pull about 3 GiB of images first: 90 minutes for the job, inside it
+    # 80 for the run step, the script's own 60 minute bound on the test (CASE_TIMEOUT) and 25
+    # minute bound on the setup (SETUP_TIMEOUT).
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Set up Go 1.27
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27'
+        id: go
+
+      - name: Free disk space
+        # the runner image carries toolchains this job never uses; three kind nodes and the
+        # database images do not fit comfortably in what is left otherwise
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null
+          df -h /
+
+      - name: Raise the inotify limits
+        # three kind clusters exhaust the default max_user_instances (128) on the second node
+        run: |
+          sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
+
+      - name: Install kind
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          version: v0.33.0
+          install_only: true
+
+      - name: Install kubectl and clusteradm (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/kubectl" https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl
+          echo "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989  $tmp/kubectl" | sha256sum -c -
+          sudo install -m 0755 "$tmp/kubectl" /usr/local/bin/kubectl
+          curl -fsSL -o "$tmp/clusteradm.tgz" https://github.com/open-cluster-management-io/clusteradm/releases/download/v1.4.0/clusteradm_linux_amd64.tar.gz
+          echo "aa94241caf353a515a0778e0ce608b4c68ced9b3e7f6fb5fe23f48393926153b  $tmp/clusteradm.tgz" | sha256sum -c -
+          tar -xzf "$tmp/clusteradm.tgz" -C "$tmp" clusteradm
+          sudo install -m 0755 "$tmp/clusteradm" /usr/local/bin/clusteradm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+          kind version
+          kubectl version --client
+          clusteradm version || true
+
+      - name: Run hack/e2e-arch.sh
+        timeout-minutes: 80
+        env:
+          CASE: ${{ matrix.case }}
+          E2E_OUT: ${{ runner.temp }}/e2e-arch
+        run: ./hack/e2e-arch.sh "$CASE"
+
+      - name: Upload logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-arch-${{ matrix.case }}-logs
+          path: |
+            ${{ runner.temp }}/e2e-arch/
+            !${{ runner.temp }}/e2e-arch/*/state/petset
+            !${{ runner.temp }}/e2e-arch/*/state/webhook-cert/tls.key
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Delete the clusters
+        # the script already deletes them on every exit path; this covers a runner step that was
+        # killed by the timeout before the script's trap could run
+        if: ${{ always() }}
+        run: |
+          for c in petset-e2e-hub petset-e2e-dc-a petset-e2e-dc-b; do kind delete cluster --name "$c" || true; done
+          docker rm -f petset-e2e-slice-dns || true

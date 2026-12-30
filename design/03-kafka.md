@@ -290,6 +290,13 @@ the failback figure.
 - **Consumers see duplicates after the move**, because offset sync is periodic. Consumers must be idempotent.
 - **A stale marker does not fence a partition.** If the old active DC is still alive but cut off, producers
   pointed at it keep writing to the wrong cluster. Fencing is the failover controller's Lease check, not this design.
+- **A planned switchover must wait for the mirror to run.** With `offset.reset = latest`, a record written to the new
+  active cluster before `mm2` on the passive side is reading is never copied to it. A rerun with a slower `mm2-1` lost 258
+  of the 3000 records produced right after the markers were flipped; the test now waits until the mirrored heartbeat
+  topic advances before producers resume.
+- **Mirroring is at-least-once.** Every marker change restarts `mm2`, and a restart can copy the records after the last
+  offset commit again. One run of five ended with one record present twice on both clusters (the producer had been
+  acknowledged once); the test bounds duplicates by one commit interval of its writers and requires that none is lost.
 - Mirror direction reversal with `IdentityReplicationPolicy` can loop. The marker allows exactly one mirror; the
   planned switchover resets the reverse offsets topic. Do not run both directions.
 - Transactions and exactly-once do not survive the move: transactional state and producer ids are per cluster.

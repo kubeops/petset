@@ -20,18 +20,23 @@
 DCDR_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 export DCDR_STATE=${DCDR_STATE:-$HOME/petset-dcdr-state}
 export KUBECONFIG=${DCDR_KUBECONFIG:-$DCDR_STATE/kubeconfig}
-export PATH=$HOME/petset-dcdr-tools:$PATH
+export PATH=${DCDR_TOOLS:-$HOME/petset-dcdr-tools}:$PATH
+# DCDR_PREFIX names every cluster and container of one test bed: petset (the manual bed) or petset-e2e
+# (hack/e2e-arch.sh), so the two never touch each other's clusters.
+PREFIX=${DCDR_PREFIX:-petset}
 mkdir -p "$DCDR_STATE"
 
-HUB=petset-hub
-DCA=petset-dc-a
-DCB=petset-dc-b
+HUB=$PREFIX-hub
+DCA=$PREFIX-dc-a
+DCB=$PREFIX-dc-b
+DNS_NAME=$PREFIX-slice-dns
 # ManagedCluster names (the names the PlacementPolicies use).
 MC_A=dc-a
 MC_B=dc-b
 MC_W=dc-w # the hub cluster registered as a third location (witness), when needed
 
 KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.35.0}
+OCM_BUNDLE_VERSION=${OCM_BUNDLE_VERSION:-1.4.0}
 
 hubk() { kubectl --context "kind-$HUB" "$@"; }
 ak() { kubectl --context "kind-$DCA" "$@"; }

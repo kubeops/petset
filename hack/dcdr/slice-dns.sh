@@ -37,7 +37,7 @@ for p in json.load(sys.stdin).get("items", []):
     out=$(printf '%s' "$out" | sort -u)
     if [[ "$out" != "$(cat "$DCDR_STATE/dns-hosts" 2>/dev/null)" ]]; then
         printf '%s\n' "$out" >"$DCDR_STATE/dns-hosts"
-        docker kill -s HUP petset-slice-dns >/dev/null
+        docker kill -s HUP $DNS_NAME >/dev/null
     fi
 }
 if [[ ${ONCE:-} == 1 ]]; then
