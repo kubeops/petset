@@ -45,15 +45,17 @@ acked() { grep producer_send_success "$OUT/$1.out" | sed -E 's/.*"value":"([^"]+
 dump() { # <pod> <bootstrap> <file>: every value in topic orders (from the beginning)
     kc "$1" kafka-console-consumer.sh --bootstrap-server "$2" --topic orders --from-beginning --timeout-ms 20000 --property print.value=true 2>/dev/null | sort >"$3"
 }
-# nrec <pod> <bootstrap>: the number of records of topic orders a read_committed consumer receives. End offsets
+# nrec <pod> <bootstrap> [cap]: the number of records of topic orders a read_committed consumer receives. End offsets
 # are NOT record counts any more: the mirror writes in transactions (exactly-once source support), and every
 # transaction leaves a commit marker that takes one offset in each partition it wrote, so the mirrored side's
-# end offset runs ahead of the source's by the number of transactions. A count that cannot be read is logged in
+# end offset runs ahead of the source's by the number of transactions. The read stops at <cap> records (default
+# 20000, far above any honest count of this case): a consumer that is still being fed (a producer running, or a
+# mirror loop) never goes idle, and a count that hangs is no count. A count that cannot be read is logged in
 # nrec.errors (and asserted empty at the end), never reported as zero.
 nrec() {
-    local out n try
+    local out n try cap=${3:-20000}
     for try in 1 2 3; do
-        out=$(kc "$1" kafka-console-consumer.sh --bootstrap-server "$2" --topic orders --from-beginning --timeout-ms 6000 --isolation-level read_committed --property print.value=true 2>&1 >/dev/null)
+        out=$(kc "$1" kafka-console-consumer.sh --bootstrap-server "$2" --topic orders --from-beginning --timeout-ms 6000 --max-messages $cap --isolation-level read_committed --property print.value=true 2>&1 >/dev/null)
         n=$(sed -n 's/.*Processed a total of \([0-9]*\) messages.*/\1/p' <<<"$out" | tail -1)
         [ -n "$n" ] && {
             echo "$n"
@@ -106,13 +108,14 @@ log "steady state: producer p1 (acks=all, 50/s) and consumer group g1 on cluster
 producer p1 kafka-0 "$BA" 1 100000
 stream c1 kafka-1 $KB/kafka-console-consumer.sh --bootstrap-server "$BA" --topic orders --group g1 --from-beginning --property print.value=true --consumer-property auto.commit.interval.ms=1000
 sleep 25
-check_ge "replication: MirrorMaker 2 copied the records of the first 25 s to cluster B" "$(nrec kafka-3 $BB)" 100
-say "A records: $(nrec kafka-0 $BA), B records: $(nrec kafka-3 $BB) (mirror lag in records: $(($(nrec kafka-0 $BA) - $(nrec kafka-3 $BB))))"
+check_ge "replication: MirrorMaker 2 copied the records of the first 25 s to cluster B" "$(nrec kafka-3 $BB 100)" 100
+say "records read (capped at 5000 while p1 writes): A $(nrec kafka-0 $BA 5000), B $(nrec kafka-3 $BB 5000)"
 say "group g1 on A: $(kc kafka-0 kafka-consumer-groups.sh --bootstrap-server $BA --describe --group g1 2>/dev/null | awk 'NR>2{l+=$6;c+=$4} END{print "committed="c" lag="l}')"
 say "group g1 on B (synced by MM2): $(kc kafka-3 kafka-consumer-groups.sh --bootstrap-server $BB --describe --group g1 2>/dev/null | awk 'NR>2{c+=$4} END{print "committed="c+0}')"
 
 log "UNPLANNED: power off the whole dc-a cluster (brokers and mm2-0)"
-LAG0=$(($(acked p1 | wc -l) - $(nrec kafka-3 $BB)))
+NACK=$(acked p1 | wc -l)
+LAG0=$((NACK - $(nrec kafka-3 $BB $((NACK + 100))))) # p1 is still writing: the read is capped just above what it has acknowledged
 ((LAG0 < 0)) && LAG0=0
 T0=$(now)
 stop_dc a
@@ -182,7 +185,8 @@ set_marker a dc-b
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"
 say "A and B now: $(wc -l <"$OUT/A.values") / $(wc -l <"$OUT/B.values") records; A minus B: $(comm -23 "$OUT/A.values" "$OUT/B.values" | wc -l); B minus A: $(comm -13 "$OUT/A.values" "$OUT/B.values" | wc -l)"
-check_le "rebuild: mirroring created no record (B holds no more than the producers wrote: a bigger number is a mirror loop)" "$(nrec kafka-3 $BB)" $(($(acked p1 | wc -l) + $(acked p2 | wc -l) + 10))
+NOLOOP=$(($(acked p1 | wc -l) + $(acked p2 | wc -l) + 10))
+check_le "rebuild: mirroring created no record (B holds no more than the producers wrote: a bigger number is a mirror loop)" "$(nrec kafka-3 $BB $((NOLOOP + 1)))" $NOLOOP
 check "rebuild: cluster A is an identical copy of B" "$(comm -3 "$OUT/A.values" "$OUT/B.values" | wc -l)" 0
 result "after rebuild, cluster A is a copy of B: $([ "$(comm -3 "$OUT/A.values" "$OUT/B.values" | wc -l)" = 0 ] && echo identical || echo DIFFERENT)"
 
@@ -244,12 +248,14 @@ until_ok 90 bash -c "grep -q producer_send_success $OUT/p3.out"
 T4=$(now)
 check_ok "failback: cluster A acknowledged a write after the switchover" grep -q producer_send_success "$OUT/p3.out"
 result "planned switchover to dc-a: producers stopped to first acknowledged write on A $(elapsed $T3 $T4) s (the old mirror stopped, the new one started and a canary round was copied before the writes resumed; no fixed wait)"
+# p3 writes for about a minute; its end is when the mirror can be judged caught up (a count under a live writer never settles)
+until_ok 300 bash -c "grep -q tool_data $OUT/p3.out"
 T5=$(now)
 for i in $(seq 1 90); do
     [ $(($(nrec kafka-0 $BA) - $(nrec kafka-3 $BB))) = "$LOSTC" ] && break
     sleep 4
 done
-result "mirror A to B caught up $(elapsed $T4 $(now)) s after the first write on A (records A=$(nrec kafka-0 $BA) B=$(nrec kafka-3 $BB), difference $LOSTC = the canaries lost before the mirror read)"
+result "mirror A to B caught up $(elapsed $T5 $(now)) s after the last write of p3, which itself wrote for $(elapsed $T4 $T5) s from its first write on A (records A=$(nrec kafka-0 $BA) B=$(nrec kafka-3 $BB), difference $LOSTC = the canaries lost before the mirror read)"
 dump kafka-0 "$BA" "$OUT/A.values"
 dump kafka-3 "$BB" "$OUT/B.values"
 acked p3 >"$OUT/p3.acked"
